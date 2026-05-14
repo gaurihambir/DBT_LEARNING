@@ -1,0 +1,254 @@
+✅ Q1: What is a Snapshot in dbt?
+✅ Answer:
+
+dbt snapshots are used to capture historical changes in records over time, typically implementing slowly changing dimension (SCD Type 2) logic.
+
+✅ Q2: Why use snapshots?
+✅ Answer:
+
+Track history of changes
+Understand past values
+Useful for auditing / analytics
+
+✅ Q4: What SCD type does dbt snapshot implement?
+✅ Answer:
+
+dbt snapshots implement SCD Type 2
+
+✅ Strategy 1: check
+✅ Q5: What is check strategy?
+✅ Answer:
+
+It tracks changes by comparing specific columns.
+
+strategy='check',
+check_cols=['price', 'status']
+
+✅ When used:
+
+No reliable timestamp
+Need column comparison
+
+✅ Strategy 2: timestamp
+✅ Q6: What is timestamp strategy?
+✅ Answer:
+
+It tracks changes using a timestamp column like updated_at.
+
+strategy='timestamp',
+updated_at='updated_at'
+
+✅ When used:
+
+Reliable updated_at exists ✅
+More efficient than check
+
+✅ Q7: What system columns does snapshot create?
+✅ Answer:
+ColumnMeaning 
+dbt_valid_from -Record start time 
+dbt_valid_to -Record end time
+dbt_scd_id -Unique change identifier
+
+✅ Q8: What does dbt_valid_to = NULL mean?
+✅ Answer:
+
+It means the record is currently active (latest version)
+
+✅ Q9: How does snapshot detect change?
+✅ Answer:
+
+check → compares column values
+timestamp → checks updated_at column
+
+✅ Q10: Example of when snapshot is useful?
+✅ Answer:
+
+Tracking price changes, user status changes, slowly changing dimension tables.
+
+✅ Q11: What happens when data changes?
+✅ Answer:
+
+A new row is inserted with updated values, and the old row gets its dbt_valid_to populated.
+
+✅ Q12: Does snapshot overwrite old data?
+✅ Answer:
+
+No, snapshot preserves historical data (append-only).
+
+✅ Q13: Difference between snapshot and incremental?
+✅ Answer:
+Feature      Incremental             Snapshot
+urpose        New data               Change tracking
+Logic         Append newrows          Versioning
+Use          casefact tablesm         dimension history
+
+✅ Q14: When to use snapshot vs incremental?
+✅ Answer:
+
+Use incremental for performance optimization and snapshot for tracking data history.
+
+ Q16: Write a snapshot example
+
+ {% snapshot customer_snapshot %}
+
+{{
+  config(
+    target_schema='snapshots',
+    unique_key='id',
+    strategy='timestamp',
+    updated_at='updated_at'
+  )
+}}
+
+SELECT * FROM {{ source('raw', 'customers') }}
+
+{% endsnapshot %}
+
+✅ Q18: What happens if unique_key is wrong?
+✅ Answer:
+
+Duplicate records
+Incorrect history ❌
+
+✅ Q19: Snapshot not capturing changes — why?
+✅ Answer:
+
+Wrong updated_at
+Missing check_cols
+unique_key incorrect
+
+✅ Q20: Snapshot running slowly — why?
+✅ Answer:
+
+Using check on many columns
+Large table size
+Missing clustering (Snowflake)
+
+✅ Q21: How do you design snapshot tables?
+✅ Answer:
+
+Use appropriate strategy
+Ensure reliable unique key
+Add clustering for performance
+
+ Q24: No timestamp — what will you do?
+✅ Answer:
+
+Use check strategy with specific columns.
+
+✅ Q25: Data updates frequently — best strategy?
+✅ Answer:
+
+timestamp strategy (efficient)
+
+✅ Q26: Column added in source — impact?
+✅ Answer:
+
+Snapshot may fail or not capture unless schema handling is defined
+
+✅ Q27: How snapshots are stored in Snowflake?
+✅ Answer:
+
+As tables in target schema
+Using append-only approach
+Uses clustering internally (optional)
+
+✅ Q28: How to optimize snapshots in Snowflake?
+✅ Answer:
+
+Use timestamp strategy
+Cluster by unique_key
+Avoid unnecessary columns
+
+❓ Question
+
+Your snapshot uses timestamp strategy, but source sends late-arriving updates. How do you handle it?
+
+Timestamp strategy fails with late-arriving data because dbt relies on updated_at ordering. To handle this, I would switch to check strategy for critical columns or ensure upstream system updates updated_at properly. Alternatively, I might introduce a merge-based pipeline or audit columns to capture changes correctly.
+
+❓ Question
+
+Snapshot is taking too long to run (billions of rows). What will you do?
+
+✅ ✅ Answer:
+
+Use timestamp strategy instead of check
+Reduce number of check_cols
+Use incremental snapshot logic using filters
+Archive historical data if not needed
+
+❓ Question
+
+Your table has 50+ columns, many change frequently. Snapshot is creating too many rows. Fix?
+
+
+✅ ✅ Answer:
+
+Avoid check_cols = 'all'
+Track only business critical columns:
+
+Jinjacheck_cols=['status', 'price']Show more lines
+👉 Why:
+
+Avoid unnecessary versioning
+Reduce storage explosion
+
+❓ Question
+
+Users report incorrect history. What could be the issue?
+
+✅ ✅ Answer (Debug mindset):
+Possible causes:
+
+Wrong unique_key
+Duplicate keys in source
+Incorrect updated_at
+Timezone mismatch
+Data mutation upstream
+
+❓ Question
+
+Source table adds new column. Snapshot fails. What will you do?
+
+Approach   When  
+Fail       Strict pipeline
+IgnoreNon-critical columns
+Recreate snapshotStructural change
+
+✅ 8️⃣ SCENARIO: Handling Soft Deletes
+❓ Question
+
+Source deletes records. Snapshot doesn’t track deletes. How to handle?
+
+✅ ✅ Answer:
+
+Add a flag column (is_deleted)
+Use it in snapshot logic
+
+q.Snapshot creating duplicate rows. Why?
+✅ ✅ Answer:
+
+unique_key not unique ❌
+Source has duplicates ❌
+
+Data comes from multiple systems. Same ID appears in both. Snapshot breaks. Fix?
+==>Use composite key:
+
+❓ Question
+
+Snapshot is reprocessing entire table every run. Why?
+
+✅ Answer:
+
+Using check strategy with many columns ❌
+No proper timestamp column ❌
+
+-------
+
+👉 Snapshot config = Change tracking engine
+
+unique_key → identity
+strategy → change detection
+updated_at / check_cols → comparison logic
+invalidate_hard_deletes → deletion tracking
