@@ -1,0 +1,247 @@
+1. What is Snowpipe?
+
+Answer:
+Snowpipe is Snowflake's continuous data ingestion service that automatically loads data files from cloud storage (AWS S3, Azure Blob Storage, GCS) into Snowflake tables as soon as new files arrive.
+
+Key Benefits
+
+Near real-time data ingestion
+Serverless (no warehouse management required)
+Automatic file detection
+Scalable and cost-effectiv
+
+2. How does Snowpipe work internally?
+
+Source System
+      |
+      v
+    Kafka
+      |
+      v
+Cloud Storage (S3/Azure Blob)
+      |
+      v
+ Event Notification
+      |
+      v
+   Snowpipe
+      |
+      v
+ COPY INTO Command
+      |
+      v
+Snowflake Table
+
+Detailed Explanation
+New file arrives in cloud storage.
+Event notification is generated.
+Notification is sent to Snowpipe.
+Snowpipe triggers an internal COPY command.
+Data gets loaded into Snowflake table.
+Load history is maintained.
+
+3. Difference Between COPY INTO and Snowpipe
+| Feature            | COPY INTO         | Snowpipe             |
+| ------------------ | ----------------- | -------------------- |
+| Loading Type       | Manual/Batch      | Automatic            |
+| Real-time          | No                | Yes                  |
+| Warehouse Required | Yes               | No                   |
+| Cost Model         | Warehouse Compute | Snowpipe Credits     |
+| Trigger            | User executes     | Event-driven         |
+| Use Case           | Bulk loads        | Continuous ingestion |
+
+Follow-up Question
+
+When would you choose COPY INTO over Snowpipe?
+
+Answer:
+
+For large historical loads or one-time migrations involving TBs of data, I would use COPY INTO. For ongoing operational data feeds and near real-time requirements, I would use Snowpipe.
+
+4. How do you monitor Snowpipe failures?
+
+SELECT *
+FROM TABLE(
+    INFORMATION_SCHEMA.COPY_HISTORY(
+        TABLE_NAME=>'EMPLOYEE'
+    )
+);
+
+OR
+SHOW PIPES;
+
+OR
+SELECT SYSTEM$PIPE_STATUS('MY_PIPE');
+
+What to Check
+Failed file loads
+Error messages
+Load timestamp
+Files pending ingestion
+Pipe execution status
+
+5. How do you handle duplicate files in Snowpipe?
+
+Snowflake automatically tracks loaded files.
+
+If the same file name is loaded again, Snowpipe skips it.
+
+How Snowflake Tracks Files
+
+Snowflake maintains metadata about:
+File Name
+File Path
+Load Timestamp
+
+This prevents accidental duplicate loading.
+
+What if Business Sends Same Data with Different File Names?
+Snowpipe treats these as different files and loads both.
+
+To avoid duplicates:
+Use MERGE statement
+MERGE INTO TARGET T
+USING STAGE_TABLE S
+ON T.ID=S.ID
+WHEN MATCHED THEN UPDATE
+WHEN NOT MATCHED THEN INSERT;
+
+OR Use Primary Business Key
+ROW_NUMBER()
+OVER(PARTITION BY EMP_ID ORDER BY LOAD_TIME DESC)
+
+Q. Does Snowpipe use a warehouse?
+Answer:
+No. Snowpipe is serverless and does not require a user-managed warehouse.
+
+Can Snowpipe load existing files already present in the stage?
+Yes. We can use ALTER PIPE REFRESH to load eligible files already available in the stage.
+
+ALTER PIPE MY_PIPE REFRESH;
+
+Q. How do you check Snowpipe status?
+SELECT SYSTEM$PIPE_STATUS('MY_PIPE');
+
+Q. What are common Snowpipe failure reasons?
+Answer:
+
+File format mismatch
+Column count mismatch
+Data type conversion errors
+Missing files
+Permission issues
+Corrupted files
+
+------------
+Snowpipe Basic Syntax
+Step 1: Create File Format
+CREATE OR REPLACE FILE FORMAT my_csv_format
+TYPE = CSV
+SKIP_HEADER = 1
+FIELD_OPTIONALLY_ENCLOSED_BY = '"';
+
+Step 2: Create Stage
+CREATE OR REPLACE STAGE my_stage
+URL='s3://my-bucket/data/'
+CREDENTIALS=(
+AWS_KEY_ID='xxxx'
+AWS_SECRET_KEY='xxxx'
+)
+FILE_FORMAT = my_csv_format;
+
+Step 3: Create Target Table
+CREATE OR REPLACE TABLE EMPLOYEE (
+    EMP_ID NUMBER,
+    EMP_NAME STRING,
+    SALARY NUMBER
+);
+
+Step 4: Create Snowpipe
+CREATE OR REPLACE PIPE EMPLOYEE_PIPE
+AUTO_INGEST = TRUE
+AS
+COPY INTO EMPLOYEE
+FROM @my_stage
+PATTERN='.*employee.*[.]csv'
+FILE_FORMAT=(FORMAT_NAME=my_csv_format);
+
+Pause Snowpipe
+ALTER PIPE EMPLOYEE_PIPE SET PIPE_EXECUTION_PAUSED = TRUE;
+
+RESUME PIPE:-
+ALTER PIPE EMPLOYEE_PIPE SET PIPE_EXECUTION_PAUSED = FALSE;
+
+
+{"executionState":"RUNNING","pendingFileCount":0,"notificationChannelName":"arn:aws:sqs:us-east-1:477977197132:sf-snowpipe-AIDAW6SNJHJGNNKVZZI7C-PVp-pgGlCBcUSly9hyeNNg","numOutstandingMessagesOnChannel":0,"lastPulledFromChannelTimestamp":"2026-09-18T06:22:39.068Z","pendingHistoryRefreshJobsCount":0}
+
+--------------
+Scenario 1: Snowpipe is not loading files
+"Files are arriving in S3, but Snowpipe is not loading data. How will you troubleshoot?"
+Step 1: Check pipe status
+SELECT SYSTEM$PIPE_STATUS('EMP_PIPE');
+
+Step 2: Verify file exists
+LIST @EMP_STAGE;
+
+Step 3: Check load history
+SELECT *
+FROM TABLE(
+INFORMATION_SCHEMA.COPY_HISTORY(
+TABLE_NAME=>'EMPLOYEE',
+START_TIME=>DATEADD(HOUR,-24,CURRENT_TIMESTAMP())
+));
+
+Step 4:
+
+Verify Event Notification
+Verify Storage Integration
+Verify IAM permissions
+Verify File Format
+
+Scenario 2: Historical Files Not Loaded
+Question
+
+"I created a Snowpipe but old files are not loading. Why?"
+
+Answer
+
+Snowpipe listens only for files arriving after pipe creation.
+ALTER PIPE EMP_PIPE REFRESH;
+
+
+Scenario 3: 1 Million Files Arriving Daily
+Question
+
+"Can Snowpipe handle a huge number of files?"
+
+Answer
+
+Yes, but Snowflake recommends:
+❌ Too many tiny files
+1 KB
+5 KB
+10 KB
+
+✅ Larger files
+100 MB - 250 MB
+
+Scenario 4: File Format Changed
+Question
+
+"Yesterday pipeline worked. Today it failed after source team made changes."
+if column want in target then
+Fix:
+Update table schema
+Update file format
+Modify transformation logic
+
+if its ignore then 
+made changes in file format
+ERROR_ON_COLUMN_COUNT_MISMATCH = FALSE 
+or 
+MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE;
+Approach 3: Skip Problem Records
+ON_ERROR='CONTINUE'
+ON_ERROR='SKIP_FILE'
+ON_ERROR='ABORT_STATEMENT'
+`

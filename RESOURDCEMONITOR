@@ -1,0 +1,45 @@
+
+What Is a Resource Monitor?
+A resource monitor tracks and controls credit consumption by warehouses. It sets credit limits and takes automatic actions (notify, suspend) when thresholds are reached.
+
+One-liner: "Resource monitors are Snowflake's built-in cost control mechanism to prevent runaway warehouse spending."
+
+Resource Monitor (credit_limit = 100)
+    │
+    ├── 50% threshold  → NOTIFY (email alert)
+    ├── 80% threshold  → NOTIFY + SUSPEND_IMMEDIATE (new queries blocked)
+    └── 100% threshold → SUSPEND (running queries finish, no new ones)
+
+
+    -- Create resource monitor
+CREATE OR REPLACE RESOURCE MONITOR cost_control
+    WITH
+        CREDIT_QUOTA = 500              -- max 500 credits
+        FREQUENCY = MONTHLY             -- resets every month
+        START_TIMESTAMP = IMMEDIATELY   -- starts now
+        TRIGGERS
+            ON 50 PERCENT DO NOTIFY
+            ON 80 PERCENT DO NOTIFY
+            ON 95 PERCENT DO SUSPEND
+            ON 100 PERCENT DO SUSPEND_IMMEDIATE;
+
+-- Assign to a specific warehouse
+ALTER WAREHOUSE COMPUTE_WH SET RESOURCE_MONITOR = cost_control;
+
+-- Assign to entire account
+ALTER ACCOUNT SET RESOURCE_MONITOR = cost_control;
+
+Interview Q&A
+Q: What is a resource monitor? A: It's a cost-control object that tracks warehouse credit usage and takes automatic actions (notify, suspend) when thresholds are reached.
+
+Q: Can you set it per user? A: No. Resource monitors work at account or warehouse level only. For per-user control, assign users to separate warehouses with individual monitors.
+
+Q: What's the difference between SUSPEND and SUSPEND_IMMEDIATE? A: SUSPEND lets running queries finish then blocks new ones. SUSPEND_IMMEDIATE kills running queries instantly.
+
+Q: Does it cover serverless costs? A: No. Resource monitors only track warehouse compute credits. Serverless features (auto-clustering, tasks, Snowpipe, etc.) are not covered.
+
+Q: Can one warehouse have multiple resource monitors? A: No. One warehouse → one resource monitor. But one monitor can be assigned to multiple warehouses.
+
+Q: Who can create resource monitors? A: Only ACCOUNTADMIN.
+
+Q: What happens when 100% is reached with SUSPEND? A: Currently running queries complete normally. New queries are rejected until the quota resets or is increased.

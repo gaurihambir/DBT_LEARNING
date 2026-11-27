@@ -1,0 +1,79 @@
+Q: What is zero-copy cloning? Does it double storage cost?
+
+Zero-Copy Cloning in Snowflake
+What Is It?
+Zero-copy cloning creates a copy of an object (table, schema, database) without physically duplicating any data. It only copies metadata (pointers to the existing micro-partitions).
+
+CREATE TABLE orders_clone CLONE orders;
+CREATE SCHEMA dev_schema CLONE prod_schema;
+CREATE DATABASE dev_db CLONE prod_db;
+
+When Does Storage Increase?
+Storage grows only when you modify the clone or the source:
+
+1. INSERT into orders_clone → creates NEW MP5 (only clone pays for MP5)
+2. DELETE from orders       → original MP2 marked deleted, clone still points to MP2
+
+┌──────────────┐
+│ orders       │──→ MP1, MP3, MP4
+└──────────────┘
+┌──────────────┐
+│ orders_clone │──→ MP1, MP2, MP3, MP4, MP5
+└──────────────┘
+
+Extra storage = MP5 (new) + MP2 (retained for clone)
+
+Rule: You only pay for the changed/added micro-partitions. Shared (unchanged) data costs nothing extra.
+
+What Gets Cloned?
+Object	                                     Cloned?
+Table structure & data	                     Yes (metadata pointers)
+Clustering keys	                             Yes (but auto-clustering is suspended on clone)
+Table grants/privileges	                     Only with COPY GRANTS
+Load history	                             No (files can be re-loaded into clone)
+Tags	                                     Yes
+Streams	                                     Yes (but become stale)
+Tasks	                                     Yes (created in suspended state)
+Pipes(external stages)	                     Yes
+Pipes (internal stages)	                     No
+External tables	                             No
+Search optimization	                         Yes (zero-copy if index is up-to-date)
+
+
+Clone + Time Travel
+You can clone an object as it existed in the past:
+-- Clone table as it was 1 hour ago
+CREATE TABLE orders_restored CLONE orders
+  AT (OFFSET => -3600);
+
+-- Clone as of specific timestamp
+CREATE TABLE orders_backup CLONE orders
+  AT (TIMESTAMP => '2026-04-12 10:00:00'::TIMESTAMP);
+
+-- Clone to state before a specific query
+CREATE TABLE orders_undo CLONE orders
+  BEFORE (STATEMENT => '8e5d0ca9-005e-44e6-b858-a8f5b37c5726');
+
+  -- Clones ALL schemas, tables, views, etc. inside the database
+CREATE DATABASE dev_db CLONE prod_db;
+
+-- Clones ALL tables, views, etc. inside the schema
+CREATE SCHEMA dev_schema CLONE prod_schema;
+
+
+Action	                                    Storage Cost	                                Compute Cost
+Creating the clone	                        Zero (metadata only)	                        Minimal
+Reading from clone	                        Zero extra	                                    Normal warehouse credits
+Modifying clone data	                    Only for changed micro-partitions	            Normal warehouse credits
+Time Travel on deleted source MPs	        Retained for clone's Time Travel + Fail-safe	None
+
+
+Key Points for Interviews
+Zero storage initially — only metadata pointers are copied
+Independent objects — changes to source don't affect clone and vice versa
+Instant — even for TB-sized tables (metadata-only operation)
+Storage grows only on changes — pay only for divergence
+Works with Time Travel — clone historical state
+Recursive — database clone includes all schemas/tables
+No extra compute — no warehouse needed for the clone operation itself
+Load history NOT cloned — data files can be re-loaded into clone

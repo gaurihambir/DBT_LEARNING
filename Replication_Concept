@@ -1,0 +1,87 @@
+
+What is Replication in Snowflake?
+
+Replication is a Snowflake feature that copies and synchronizes databases and other supported objects from a source (primary) account to a target (secondary) account. It is mainly used for:
+
+Disaster Recovery (DR)
+Business Continuity
+Cross-region availability
+Cross-cloud availability (AWS, Azure, GCP)
+Backup and failover strategies.
+
+--How its work
+Primary Account (Source)
+        |
+        | Replication
+        v
+Secondary Account (Target)
+
+Users perform all DML/DDL operations on the Primary.
+Secondary databases are read-only replicas.
+Snowflake periodically refreshes the secondary with changes from the primary.
+
+Types of Replication
+1. Database Replication
+
+Replicates a specific database to another Snowflake account.
+
+2. Replication Group
+
+2.Replicates multiple objects together as a unit.
+
+Example:
+
+Databases
+Shares
+Other supported objects
+
+Provides read-only replicas.
+
+3. Failover Group
+
+An advanced replication group that supports failover/failback.
+
+During a disaster:
+Primary Account Down
+        ↓
+Promote Secondary
+        ↓
+Becomes New Primary
+The promoted account becomes read-write and business operations continue.
+
+Example: Database Replication
+Step 1: Enable Replication
+
+In source account:
+ALTER DATABASE SALES_DB
+ENABLE REPLICATION TO ACCOUNTS myorg.target_acct;
+
+Step 2: Create Replica
+
+In target account:
+CREATE DATABASE SALES_DB_REP
+AS REPLICA OF myorg.source_acct.SALES_DB;
+
+Step 3: Refresh Replica
+ALTER DATABASE SALES_DB_REP REFRESH;
+
+--consider two region -- mumbai (primary rigion) and singa(secondary):
+
+Customer and Sales databases are continuously replicated.
+
+If Mumbai region becomes unavailable:
+
+Promote Singapore replica.
+Point applications to Singapore.
+Continue business with minimal downtime.
+
+This is the main disaster recovery use case.
+
+
+| Feature                      | Replication            | Time Travel             |
+| ---------------------------- | ---------------------- | ----------------------- |
+| Purpose                      | Disaster Recovery      | Recover historical data |
+| Location                     | Another account/region | Same account            |
+| Protects from Region Failure | Yes                    | No                      |
+| Recover Deleted Data         | Indirectly             | Yes                     |
+| DR Strategy                  | Yes                    | No                      |

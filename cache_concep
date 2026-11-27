@@ -1,0 +1,195 @@
+Q.Explain the 3 caching layers in Snowflake.
+-In Snowflake, cache is used to store previously processed data so that repeated queries run faster.
+
+Snowflake's 3 Caching Layers
+
+1. Metadata Cache (Cloud Services Layer)
+
+Aspect-Detail
+Where	-Cloud Services layer (always on)
+What's cached	-Table row counts, MIN/MAX values, file references, DDL info
+No warehouse needed	Queries answered purely from metadata
+Cost-Free (no credits)
+Example queries that hit only metadata cache:
+
+sql
+SELECT COUNT(*) FROM my_table;          -- row count from metadata
+SELECT MIN(order_date) FROM my_table;   -- MIN/MAX from micro-partition metadata
+SHOW TABLES;
+
+
+2. Query Result Cache (Cloud Services Layer)
+Aspect	Detail
+Where	Cloud Services layer
+What's cached	--Exact results of previously executed queries
+Duration	24 hours (resets if underlying data changes)
+No warehouse needed	Returns instantly, no compute used
+Cost	Free (no credits)
+Conditions for cache hit — ALL must be true:
+
+Exact same SQL text (case-sensitive, whitespace matters)
+Same role (RBAC permissions)
+Underlying data has NOT changed
+Within 24 hours of original query
+No non-deterministic functions (CURRENT_TIMESTAMP(), RANDOM(), etc.)
+sql
+-- Run 1: takes 30 seconds, uses warehouse
+SELECT * FROM sales WHERE region = 'US';
+
+-- Run 2 (within 24hrs, same role, no data change): instant, NO warehouse
+
+SELECT * FROM sales WHERE region = 'US';  -- cache hit!
+
+-- Cache MISS (different case):
+SELECT * FROM SALES WHERE region = 'US';  -- different SQL text!
+
+3. Local Disk Cache / Warehouse Cache (SSD)
+Aspect	Detail
+Where	-SSD storage on warehouse compute nodes
+What's cached	-Raw micro-partition data (columnar file data)
+Duration	As long as warehouse is running (suspended = cache lost)
+Warehouse needed	Yes
+Cost	Credits (warehouse must be active)
+How it works:
+
+First query reads from remote storage → cached on local SSD
+Next query on same data reads from local SSD instead of remote storage
+Much faster I/O (SSD vs network)
+text
+Query 1: SELECT * FROM sales WHERE year = 2024;
+         → Reads from remote storage → caches on SSD
+         → Takes 10 seconds
+
+Query 2: SELECT SUM(amount) FROM sales WHERE year = 2024;
+         → Same micro-partitions already on SSD
+         → Takes 3 seconds (faster!)
+
+Cache lost when:
+Warehouse is suspended (SSD wiped)
+Warehouse is resized (new nodes don't have old cache)
+Flow: How Snowflake Checks All 3 Layers
+text
+Query arrives
+    │
+    ▼
+[1] Result Cache hit? ──YES──→ Return instantly (free, no warehouse)
+    │ NO
+    ▼
+[2] Metadata Cache enough? ──YES──→ Return from metadata (free)
+    │ NO
+    ▼
+[3] Warehouse SSD has data? ──YES──→ Read from local SSD (fast)
+    │ NO
+    ▼
+[4] Read from Remote Storage (slowest)
+    └──→ Cache on SSD for next time
+
+Quick Comparison
+
+              Metadata Cache	                          Result Cache	                  Warehouse (SSD) Cache
+Layer	      Cloud Services	                           Cloud Services	              Compute (Warehouse)
+Stores-       Table stats/metadata	                       Full query results	           Raw columnar data
+Lifetime-     Always available	                           24 hours	                       Until suspend/resize
+Warehouse needed?-No	                                      No	                           Yes
+Credits?	 NO                                             	No	                        Yes
+Speed	I     nstant	                                      Instant	                   Fast (SSD)
+
+
+Interview One-Liner
+Snowflake checks Result Cache first (free, instant), then Metadata Cache (free, stats only), then Warehouse SSD Cache (fast local reads),
+and finally Remote Storage (slowest). Suspending a warehouse clears only the SSD cache.
+
+
+How Snowflake Internally Matches Result Cache
+What Snowflake Checks (Internal Hash Matching):
+When you submit a query, Snowflake generates a hash from these inputs:
+
+HASH = function of:
+  ├── SQL text (exact, case-sensitive, including whitespace)
+  ├── Database & Schema context
+  ├── Role executing the query
+  ├── Warehouse (not checked — any warehouse can use the cache)
+  ├── All parameter settings (timezone, date format, etc.)
+  └── Data freshness (has underlying table changed since last run?)
+
+If the hash matches an existing cached result AND the data hasn't changed → cache hit.
+
+Data Change Detection:
+Snowflake tracks a version ID on every table. Any DML (INSERT/UPDATE/DELETE/MERGE) increments this version.
+
+Query cached at:  table version = 105
+Current version:  table version = 105  → CACHE HIT
+Current version:  table version = 106  → CACHE MISS (data changed)
+
+Even if the DML didn't affect the rows your query returns, the cache is still invalidated for the entire table
+
+How to Track — Query History & Profile
+1. Query History (SQL)
+
+SELECT
+    query_id,
+    query_text,
+    warehouse_name,
+    bytes_scanned,
+    bytes_written_to_result,
+    percentage_scanned_from_cache,
+    partitions_scanned,
+    partitions_total,
+    execution_status,
+    start_time,
+    total_elapsed_time
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(hour, -24, CURRENT_TIMESTAMP())
+ORDER BY start_time DESC
+LIMIT 50;
+
+
+Key Columns to Look At:
+Column	            What It Tells You
+BYTES_SCANNED	0 = result cache hit (no data read)
+PERCENTAGE_SCANNED_FROM_CACHE	% of data read from SSD cache (warehouse cache)
+PARTITIONS_SCANNED	0 = no micro-partitions read (cache hit)
+WAREHOUSE_NAME	NULL = no warehouse used (result cache hit!)
+
+
+2. How to Identify Each Cache Type:
+SELECT
+    query_id,
+    query_text,
+    CASE
+        WHEN warehouse_name IS NULL AND bytes_scanned = 0
+            THEN 'RESULT CACHE HIT'
+        WHEN partitions_scanned = 0 AND warehouse_name IS NULL
+            THEN 'METADATA CACHE HIT'
+        WHEN perc
+        e > 0
+            THEN 'SSD CACHE (partial: ' || percentage_scanned_from_cache || '%)'
+        ELSE 'REMOTE STORAGE (no cache)'
+    END AS cache_type,
+    total_elapsed_time,
+    bytes_scanned,
+    partitions_scanned,
+    partitions_total
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD(hour, -24, CURRENT_TIMESTAMP())
+ORDER BY start_time DESC
+LIMIT 50;
+
+
+3. Query Profile (Snowsight UI)
+In Query Profile (click any query in History), look at the TableScan node:
+
+Partitions scanned:     0    ← result cache (nothing scanned)
+Partitions total:    1000
+
+Percentage scanned from cache: 85%  ← 85% from SSD, 15% from remote
+
+If there is no TableScan node at all → query was served entirely from Result Cache.
+
+Quick Cheat Sheet:
+You see this...	It means...
+warehouse_name = NULL + bytes_scanned = 0	Result Cache hit
+No TableScan node in Query Profile	Result Cache hit
+partitions_scanned = 0 + instant response	Metadata Cache hit
+percentage_scanned_from_cache = 80% from SSD cache, 20% from remote
+percentage_scanned_from_cache = 0%	Everything from remote storage (cold start)

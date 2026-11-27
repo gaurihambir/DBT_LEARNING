@@ -1,0 +1,100 @@
+--What is a DMF?
+
+A Data Metric Function (DMF) is a Snowflake object that measures the quality of data in a table or view. It calculates metrics such as:
+
+Null count
+Duplicate count
+Freshness
+Row count
+Referential integrity
+Accepted values
+Custom business validations
+
+A DMF only returns a metric value. To determine whether the data is good or bad, you combine the DMF with an Expectation.
+
+--Why DMF is Needed
+
+Suppose you're loading customer data daily.
+
+Problems:
+
+Email column contains NULL values.
+Duplicate Customer IDs are loaded.
+Data is not refreshed for 2 days.
+Invalid country codes appear.
+
+Without DMFs, you have to write manual validation queries.
+
+With DMFs, Snowflake automatically monitors data quality and reports violations.
+
+
+-- Architecture
+Table/View
+    |
+    v
+DMF Calculation
+    |
+    v
+Expectation
+    |
+    v
+Pass / Fail
+    |
+    v
+Dashboard & Alerts
+
+-- example
+CREATE OR REPLACE TABLE CUSTOMER
+(
+    CUSTOMER_ID NUMBER,
+    NAME VARCHAR,
+    EMAIL VARCHAR
+);
+
+INSERT INTO CUSTOMER VALUES
+(1,'John','john@gmail.com'),
+(2,'Sam',NULL),
+(3,'Mike','mike@gmail.com'),
+(3,'Mike','mike@gmail.com');
+
+--Problems:
+
+EMAIL has NULL value.
+CUSTOMER_ID has duplicate value.
+
+--solution
+ALTER TABLE CUSTOMER
+SET DATA_METRIC_SCHEDULE = '5 MINUTE';
+
+This runs quality checks automatically
+
+Example 1: Null Percentage
+
+ALTER TABLE CUSTOMER ADD DATA METRIC FUNCTION SNOWFLAKE.CORE.NULL_PERCENT ON (EMAIL);
+
+it checks how many emails are null
+
+Example 2: Duplicate Count
+ALTER TABLE CUSTOMER ADD DATA METRIC FUNCTION SNOWFLAKE.CORE.DUPLICATE_COUNT ON (customer_id)
+
+Example 3: Freshness
+ALTER TABLE CUSTOMER ADD DATA METRIC FUNCTION SNOWFLAKE.CORE.freshness ON ()
+
+checks:- When was the table last updated?
+
+Frequently Used System DMFs:-
+NULL_COUNT
+NULL_PERCENT
+DUPLICATE_COUNT
+ROW_COUNT
+UNIQUE_COUNT
+FRESHNESS
+ACCEPTED_VALUES
+REFERENTIAL_INTEGRITY_COUNT
+BLANK_COUNT
+INVALID_JSON_COUNT
+SCHEMA_CHANGE_COUNT
+
+
+
+

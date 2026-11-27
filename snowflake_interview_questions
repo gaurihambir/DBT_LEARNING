@@ -1,0 +1,102 @@
+---HCL and cgi internal interview question
+
+1.Which snowfalke version you are used?
+
+->Snowflake is a SaaS platform and gets updated automatically, so we typically do not manage versions manually.
+  SELECT CURRENT_VERSION();
+
+2.what is micropartition?
+
+3.what is search optimization in snowfalke?
+
+4.how do you load data from aws to snowfalke ?
+
+5.write query for file format?
+
+6.Assume in csv there is blank spaces for ids column and i want this blank null values in snowfalke instead of spaces how do i handeled it and try to solve it by various approach?
+
+7.what is snowpipe? write syntax 
+
+8.what is cdc?
+
+9.what is merge?
+
+10.what is stream ? and how do we differentiate actual deleted and updated records in snowflake for standard stream?
+
+11.what is warehouse?
+
+12.what is time travel and fail safe?
+
+13. how to optimized perormance?
+
+14.take a one example and write procedure to load data ?
+
+15.Are you working on migration?
+
+16.what are the table types?
+
+17.what is iceburge table?
+
+18.what is dynamic table?
+
+19. expalin snowflake architecture and whats is differnce between traditional warehouse and snowfalke warehouse?
+
+20.what is metadata?
+
+22.what is task?
+
+23.what are the snowfalke editions?
+
+24.what is stage and how its create write synatx?
+
+25.how query execute in snowfalke?
+
+26.what are the challanges facing in your project?
+
+27.what is zero copy cloning?
+
+28.how to achiev incremental loading in snowflake?
+
+29.what is scd?
+
+30.what is resource monitor?
+
+31.which error you are facing while running procedures?
+
+32.what is function?
+
+33.what is masking policy?
+
+34. what are the ways to achiev row level and column level secqurity?
+
+35.what is cache?
+
+36.i am running qury on small warehouse and middle of that i changed wharehouse size what will happened?
+
+37.what is standared and economy policy?
+
+38.what is view and how many types?
+
+39.what is ingestion?
+
+40.what is snowpark?
+
+41.what is transformation?
+
+42.How do you define transaction in snowflake ?
+
+43.What is aggregation how  many types ?
+
+44.What is cursor ?
+
+45.What is external table and how it reads ?
+
+46.what are the default role in snowfalke?
+
+47.what is metadata?
+
+48. what is query Acceleration?
+
+49. what is clusturing and purning?
+
+50.how to check bad purning?

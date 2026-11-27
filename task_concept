@@ -1,0 +1,549 @@
+
+-- SNOWFLAKE TASKS - COMPLETE GUIDE WITH SCENARIOS
+-A Task is a scheduled or event-driven object that executes SQL statements or stored procedures automatically.
+-Tasks are created in SUSPENDED state and must be RESUMED.
+
+
+-- 1. SETUP: Create Source Tables
+
+CREATE OR REPLACE TABLE raw_orders (
+    order_id INT AUTOINCREMENT,
+    customer_name VARCHAR,
+    product VARCHAR,
+    amount NUMBER(10,2),
+    order_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE TABLE processed_orders (
+    order_id INT,
+    customer_name VARCHAR,
+    product VARCHAR,
+    amount NUMBER(10,2),
+    order_date TIMESTAMP,
+    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE TABLE daily_summary (
+    summary_date DATE,
+    total_orders INT,
+    total_revenue NUMBER(12,2),
+    avg_order_value NUMBER(10,2),
+    generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+INSERT INTO raw_orders (customer_name, product, amount) VALUES
+('Rahul', 'Laptop', 50000),
+('Priya', 'Phone', 30000),
+('Amit', 'Tablet', 20000);
+
+
+
+-- 2. SCENARIO 1: Simple Scheduled Task (User-Managed Warehouse)
+-- Runs every 5 minutes on a specific warehouse
+
+CREATE OR REPLACE TASK task_simple_scheduled
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '5 MINUTES'
+AS
+    INSERT INTO processed_orders (order_id, customer_name, product, amount, order_date)
+    SELECT order_id, customer_name, product, amount, order_date
+    FROM raw_orders
+    WHERE order_date > DATEADD(minute, -5, CURRENT_TIMESTAMP());
+
+-- Task is SUSPENDED by default. Must RESUME to start.
+-- ALTER TASK task_simple_scheduled RESUME;
+
+
+
+-- 3. SCENARIO 2: Serverless Task (No Warehouse Needed)
+-- Snowflake auto-manages compute resources
+
+CREATE OR REPLACE TASK task_serverless_example
+    SCHEDULE = '10 MINUTES'
+AS
+    INSERT INTO daily_summary (summary_date, total_orders, total_revenue, avg_order_value)
+    SELECT
+        CURRENT_DATE(),
+        COUNT(*),
+        SUM(amount),
+        AVG(amount)
+    FROM raw_orders
+    WHERE DATE(order_date) = CURRENT_DATE();
+
+-- No WAREHOUSE parameter = serverless task
+-- Snowflake auto-scales compute
+
+
+
+-- 4. SCENARIO 3: CRON Schedule
+-- Run at specific times using CRON expressions
+
+
+-- Every day at 6 AM IST (UTC+5:30)
+CREATE OR REPLACE TASK task_daily_6am
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = 'USING CRON 0 6 * * * Asia/Kolkata'
+AS
+    INSERT INTO daily_summary (summary_date, total_orders, total_revenue, avg_order_value)
+    SELECT CURRENT_DATE() - 1, COUNT(*), SUM(amount), AVG(amount)
+    FROM raw_orders
+    WHERE DATE(order_date) = CURRENT_DATE() - 1;
+
+-- CRON FORMAT: minute hour day-of-month month day-of-week timezone
+-- ┌───────────── minute (0 - 59)
+-- │ ┌───────────── hour (0 - 23)
+-- │ │ ┌───────────── day of month (1 - 31)
+-- │ │ │ ┌───────────── month (1 - 12)
+-- │ │ │ │ ┌───────────── day of week (0 - 6) (SUN=0 or SUN)
+-- │ │ │ │ │
+-- * * * * *
+
+-- Every Monday at 9 AM UTC
+CREATE OR REPLACE TASK task_weekly_monday
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = 'USING CRON 0 9 * * MON UTC'
+AS
+    SELECT 1;
+
+-- Every hour at minute 30
+CREATE OR REPLACE TASK task_every_hour_at_30
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = 'USING CRON 30 * * * * UTC'
+AS
+    SELECT 1;
+
+-- First day of every month at midnight
+CREATE OR REPLACE TASK task_monthly
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = 'USING CRON 0 0 1 * * UTC'
+AS
+    SELECT 1;
+
+
+
+-- 5. SCENARIO 4: Stream-Triggered Task (Event-Driven)
+-- Runs ONLY when stream has new data
+
+CREATE OR REPLACE STREAM raw_orders_stream ON TABLE raw_orders;
+
+CREATE OR REPLACE TASK task_stream_triggered
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '1 MINUTE'
+    WHEN SYSTEM$STREAM_HAS_DATA('raw_orders_stream')
+AS
+    INSERT INTO processed_orders (order_id, customer_name, product, amount, order_date)
+    SELECT order_id, customer_name, product, amount, order_date
+    FROM raw_orders_stream
+    WHERE METADATA$ACTION = 'INSERT';
+
+-- This task checks every 1 minute:
+--   IF stream has data → RUN the task
+--   IF stream is empty → SKIP (no compute used, no credits)
+
+
+
+-- 6. SCENARIO 5: Task with Stored Procedure
+
+CREATE OR REPLACE PROCEDURE sp_process_orders()
+    RETURNS VARCHAR
+    LANGUAGE SQL
+AS
+BEGIN
+    INSERT INTO processed_orders (order_id, customer_name, product, amount, order_date)
+    SELECT order_id, customer_name, product, amount, order_date
+    FROM raw_orders
+    WHERE order_date > DATEADD(hour, -1, CURRENT_TIMESTAMP());
+
+    RETURN 'Orders processed successfully';
+END;
+
+CREATE OR REPLACE TASK task_call_procedure
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '60 MINUTES'
+AS
+    CALL sp_process_orders();
+
+
+
+-- 7. SCENARIO 6: Task Graph (DAG) - Multiple Dependent Tasks
+
+-- Pipeline: Extract → Transform → Load → Report
+--
+--   task_root (scheduled)
+--       ├──→ task_extract_customers (parallel)
+--       ├──→ task_extract_products   (parallel)
+--       └──→ Both complete ──→ task_aggregate
+--                                └──→ task_finalizer (cleanup)
+
+CREATE OR REPLACE TABLE stg_customers (id INT, name VARCHAR, loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP());
+CREATE OR REPLACE TABLE stg_products (id INT, product VARCHAR, loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP());
+CREATE OR REPLACE TABLE agg_report (metric VARCHAR, value NUMBER, generated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP());
+
+-- ROOT TASK (only root has SCHEDULE)
+CREATE OR REPLACE TASK dag_root
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '5 MINUTES'
+    TASK_AUTO_RETRY_ATTEMPTS = 2
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 3
+AS
+    SELECT 1;
+
+-- CHILD TASK A (runs after root, in parallel with B)
+CREATE OR REPLACE TASK dag_extract_customers
+    WAREHOUSE = COMPUTE_WH
+    AFTER dag_root
+AS
+    INSERT INTO stg_customers (id, name)
+    SELECT DISTINCT order_id, customer_name FROM raw_orders;
+
+-- CHILD TASK B (runs after root, in parallel with A)
+CREATE OR REPLACE TASK dag_extract_products
+    WAREHOUSE = COMPUTE_WH
+    AFTER dag_root
+AS
+    INSERT INTO stg_products (id, product)
+    SELECT DISTINCT order_id, product FROM raw_orders;
+
+-- CHILD TASK C (runs after BOTH A and B complete)
+CREATE OR REPLACE TASK dag_aggregate
+    WAREHOUSE = COMPUTE_WH
+    AFTER dag_extract_customers, dag_extract_products
+AS
+    INSERT INTO agg_report (metric, value)
+    SELECT 'total_customers', COUNT(DISTINCT name) FROM stg_customers
+    UNION ALL
+    SELECT 'total_products', COUNT(DISTINCT product) FROM stg_products;
+
+-- FINALIZER TASK (runs after ALL tasks complete or fail)
+CREATE OR REPLACE TASK dag_finalizer
+    WAREHOUSE = COMPUTE_WH
+    FINALIZE = dag_root
+AS
+    DELETE FROM stg_customers;
+
+-- Resume all tasks in the DAG
+-- ALTER TASK dag_finalizer RESUME;
+-- ALTER TASK dag_aggregate RESUME;
+-- ALTER TASK dag_extract_customers RESUME;
+-- ALTER TASK dag_extract_products RESUME;
+-- ALTER TASK dag_root RESUME;
+
+-- OR use this shortcut to resume ALL tasks at once:
+-- SELECT SYSTEM$TASK_DEPENDENTS_ENABLE('dag_root');
+
+
+
+-- 8. SCENARIO 7: Task with Error Handling & Auto-Retry
+
+CREATE OR REPLACE TASK task_with_retry
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '10 MINUTES'
+    TASK_AUTO_RETRY_ATTEMPTS = 3
+    SUSPEND_TASK_AFTER_NUM_FAILURES = 5
+    USER_TASK_TIMEOUT_MS = 300000
+AS
+    INSERT INTO processed_orders (order_id, customer_name, product, amount, order_date)
+    SELECT order_id, customer_name, product, amount, order_date
+    FROM raw_orders
+    WHERE order_date >= DATEADD(minute, -10, CURRENT_TIMESTAMP());
+
+-- TASK_AUTO_RETRY_ATTEMPTS = 3    → Retry up to 3 times on failure
+-- SUSPEND_TASK_AFTER_NUM_FAILURES = 5 → Suspend after 5 consecutive failures
+-- USER_TASK_TIMEOUT_MS = 300000   → Timeout after 5 minutes (300,000 ms)
+
+
+
+-- 9. SCENARIO 8: Task with CONFIG (Pass Parameters)
+
+CREATE OR REPLACE TASK task_with_config
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '30 MINUTES'
+    CONFIG = '{"env": "production", "batch_size": 1000, "target_table": "processed_orders"}'
+AS
+    BEGIN
+        LET env := (SELECT SYSTEM$GET_TASK_GRAPH_CONFIG('env'));
+        LET batch := (SELECT SYSTEM$GET_TASK_GRAPH_CONFIG('batch_size'));
+        INSERT INTO processed_orders (order_id, customer_name, product, amount, order_date)
+        SELECT order_id, customer_name, product, amount, order_date
+        FROM raw_orders
+        LIMIT :batch;
+    END;
+
+
+
+-- 10. SCENARIO 9: Pass Return Values Between Tasks
+
+CREATE OR REPLACE TABLE task_log (task_name VARCHAR, return_val VARCHAR, logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP());
+
+CREATE OR REPLACE TASK task_parent
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '5 MINUTES'
+AS
+    BEGIN
+        LET cnt := (SELECT COUNT(*) FROM raw_orders);
+        CALL SYSTEM$SET_RETURN_VALUE(:cnt::VARCHAR);
+    END;
+
+CREATE OR REPLACE TASK task_child
+    WAREHOUSE = COMPUTE_WH
+    AFTER task_parent
+AS
+    BEGIN
+        LET parent_val := (SELECT SYSTEM$GET_PREDECESSOR_RETURN_VALUE('TASK_PARENT'));
+        INSERT INTO task_log VALUES ('task_child', :parent_val, CURRENT_TIMESTAMP());
+    END;
+
+
+
+-- 11. TASK MANAGEMENT COMMANDS
+
+
+-- Show all tasks
+SHOW TASKS;
+
+-- Describe a specific task
+DESCRIBE TASK task_simple_scheduled;
+
+-- Resume a task (start it)
+-- ALTER TASK task_simple_scheduled RESUME;
+
+-- Suspend a task (stop it)
+-- ALTER TASK task_simple_scheduled SUSPEND;
+
+-- Run a task manually (one-time, for testing)
+-- EXECUTE TASK task_simple_scheduled;
+
+-- Retry the last failed run of a task graph
+-- EXECUTE TASK dag_root RETRY LAST;
+
+-- Resume all tasks in a DAG at once
+-- SELECT SYSTEM$TASK_DEPENDENTS_ENABLE('dag_root');
+
+-- Modify a task (must suspend root first for DAGs)
+-- ALTER TASK task_simple_scheduled SET SCHEDULE = '10 MINUTES';
+-- ALTER TASK task_simple_scheduled SET WAREHOUSE = LARGE_WH;
+
+-- Drop a task
+-- DROP TASK IF EXISTS task_simple_scheduled;
+
+-- Check if stream has data (used in WHEN clause)
+SELECT SYSTEM$STREAM_HAS_DATA('raw_orders_stream');
+
+
+
+-- 12. MONITORING: Task History
+
+
+-- Recent task runs (Information Schema - last 7 days)
+SELECT
+    name,
+    state,
+    scheduled_time,
+    query_start_time,
+    completed_time,
+    DATEDIFF(second, query_start_time, completed_time) AS run_seconds,
+    error_code,
+    error_message
+FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY(
+    SCHEDULED_TIME_RANGE_START => DATEADD(hour, -24, CURRENT_TIMESTAMP()),
+    RESULT_LIMIT => 50
+))
+ORDER BY scheduled_time DESC;
+
+-- Task history from Account Usage (up to 365 days)
+SELECT
+    name,
+    state,
+    scheduled_time,
+    completed_time,
+    error_message
+FROM SNOWFLAKE.ACCOUNT_USAGE.TASK_HISTORY
+WHERE scheduled_time >= DATEADD(day, -7, CURRENT_TIMESTAMP())
+ORDER BY scheduled_time DESC
+LIMIT 50;
+
+-- Currently running task graphs
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.CURRENT_TASK_GRAPHS())
+ORDER BY scheduled_time DESC;
+
+-- Completed task graphs (last 60 minutes)
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.COMPLETE_TASK_GRAPHS())
+ORDER BY scheduled_time DESC;
+
+-- View task dependencies (DAG structure)
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.TASK_DEPENDENTS(
+    TASK_NAME => 'dag_root',
+    RECURSIVE => TRUE
+));
+
+
+
+-- 13. MONITORING: Serverless Task Credits
+
+SELECT
+    start_time,
+    end_time,
+    task_name,
+    credits_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.SERVERLESS_TASK_HISTORY
+ORDER BY start_time DESC
+LIMIT 20;
+
+
+
+-- 14. SCENARIO 10: Full Stream + Task Pipeline
+
+CREATE OR REPLACE TABLE sales_raw (
+    sale_id INT AUTOINCREMENT,
+    item VARCHAR,
+    qty INT,
+    price NUMBER(10,2),
+    sale_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE TABLE sales_processed (
+    sale_id INT,
+    item VARCHAR,
+    qty INT,
+    price NUMBER(10,2),
+    total NUMBER(10,2),
+    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE TABLE sales_daily_agg (
+    sale_date DATE,
+    total_items INT,
+    total_revenue NUMBER(12,2),
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE STREAM sales_stream ON TABLE sales_raw;
+
+-- Task 1: Process raw sales when stream has data
+CREATE OR REPLACE TASK task_process_sales
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '1 MINUTE'
+    WHEN SYSTEM$STREAM_HAS_DATA('sales_stream')
+AS
+    INSERT INTO sales_processed (sale_id, item, qty, price, total)
+    SELECT sale_id, item, qty, price, qty * price
+    FROM sales_stream
+    WHERE METADATA$ACTION = 'INSERT';
+
+-- Task 2: Aggregate daily (child task, runs after task 1)
+CREATE OR REPLACE TASK task_daily_agg
+    WAREHOUSE = COMPUTE_WH
+    AFTER task_process_sales
+AS
+    MERGE INTO sales_daily_agg t
+    USING (
+        SELECT DATE(processed_at) AS sale_date,
+               SUM(qty) AS total_items,
+               SUM(total) AS total_revenue
+        FROM sales_processed
+        GROUP BY DATE(processed_at)
+    ) s ON t.sale_date = s.sale_date
+    WHEN MATCHED THEN UPDATE SET
+        t.total_items = s.total_items,
+        t.total_revenue = s.total_revenue,
+        t.updated_at = CURRENT_TIMESTAMP()
+    WHEN NOT MATCHED THEN INSERT (sale_date, total_items, total_revenue)
+        VALUES (s.sale_date, s.total_items, s.total_revenue);
+
+-- Resume tasks (child first, then root)
+-- ALTER TASK task_daily_agg RESUME;
+-- ALTER TASK task_process_sales RESUME;
+
+-- Test: insert data and watch the pipeline
+-- INSERT INTO sales_raw (item, qty, price) VALUES
+-- ('Laptop', 2, 50000),
+-- ('Mouse', 10, 500),
+-- ('Keyboard', 5, 1500);
+
+-- Check results after ~1-2 minutes:
+-- SELECT * FROM sales_processed;
+-- SELECT * FROM sales_daily_agg;
+
+
+
+-- 15. SERVERLESS vs USER-MANAGED COMPARISON
+
+-- Serverless (no WAREHOUSE parameter):
+--   + Snowflake auto-manages compute
+--   + Auto-scales based on workload
+--   + No warehouse idle time costs
+--   - Max compute = XXLARGE equivalent
+--   - Billed per compute-hour
+
+-- User-Managed (with WAREHOUSE parameter):
+--   + Full control over compute size
+--   + Can use warehouse > XXLARGE
+--   + Shared warehouse across tasks
+--   - Must manage warehouse sizing
+--   - 60-second minimum billing per resume
+
+
+
+-- 16. OVERLAP POLICY (for Task Graphs)
+
+-- What happens if a task graph takes longer than the schedule?
+
+-- NO_OVERLAP (default): Skip the next run if current is still running
+-- ALTER TASK dag_root SET OVERLAP_POLICY = NO_OVERLAP;
+
+-- ALLOW_CHILD_OVERLAP: Root never overlaps, but children can
+-- ALTER TASK dag_root SET OVERLAP_POLICY = ALLOW_CHILD_OVERLAP;
+
+-- ALLOW_ALL_OVERLAP: Full parallelism, multiple instances can run
+-- ALTER TASK dag_root SET OVERLAP_POLICY = ALLOW_ALL_OVERLAP;
+
+
+
+-- SUMMARY CHEAT SHEET
+
+-- Type             | When It Runs                       | Use Case
+-- Scheduled        | Fixed interval (1 MIN, 5 MIN, etc) | Periodic ETL, reports
+-- CRON             | Specific time (0 6 * * * UTC)      | Daily/weekly jobs
+-- Stream-Triggered | When stream has new data            | Event-driven CDC
+-- Child Task       | After parent completes (AFTER)      | DAG/pipeline steps
+-- Finalizer        | After all DAG tasks complete        | Cleanup, notifications
+--
+-- Key Rules:
+-- 1. Tasks are created SUSPENDED - must ALTER TASK ... RESUME
+-- 2. Only ROOT task has SCHEDULE - child tasks use AFTER
+-- 3. For DAGs: suspend root first before modifying any task
+-- 4. WHEN clause only supports SYSTEM$STREAM_HAS_DATA()
+-- 5. EXECUTE TASK runs manually (for testing)
+-- 6. SYSTEM$TASK_DEPENDENTS_ENABLE resumes entire DAG at once
+-- 7. Max 1000 tasks per DAG, 100 parents/children per task
+-- 8. All tasks in a DAG must have same owner and same DB/schema
+
+
+
+-- CLEANUP (uncomment to run)
+
+-- ALTER TASK task_process_sales SUSPEND;
+-- ALTER TASK task_daily_agg SUSPEND;
+-- ALTER TASK dag_root SUSPEND;
+-- DROP TASK IF EXISTS task_simple_scheduled;
+-- DROP TASK IF EXISTS task_serverless_example;
+-- DROP TASK IF EXISTS task_daily_6am;
+-- DROP TASK IF EXISTS task_weekly_monday;
+-- DROP TASK IF EXISTS task_every_hour_at_30;
+-- DROP TASK IF EXISTS task_monthly;
+-- DROP TASK IF EXISTS task_stream_triggered;
+-- DROP TASK IF EXISTS task_call_procedure;
+-- DROP TASK IF EXISTS dag_finalizer;
+-- DROP TASK IF EXISTS dag_aggregate;
+-- DROP TASK IF EXISTS dag_extract_customers;
+-- DROP TASK IF EXISTS dag_extract_products;
+-- DROP TASK IF EXISTS dag_root;
+-- DROP TASK IF EXISTS task_with_retry;
+-- DROP TASK IF EXISTS task_with_config;
+-- DROP TASK IF EXISTS task_parent;
+-- DROP TASK IF EXISTS task_child;
+-- DROP TASK IF EXISTS task_process_sales;
+-- DROP TASK IF EXISTS task_daily_agg;

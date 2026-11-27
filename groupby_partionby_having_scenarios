@@ -1,0 +1,245 @@
+CREATE  or replace TABLE employees (
+    emp_id INT PRIMARY KEY,
+    emp_name VARCHAR(50),
+    department VARCHAR(30),
+    salary INT,
+    joining_date DATE
+);
+
+-- GROUP BY: One row per department (5 departments → 5 rows)
+
+SELECT department, SUM(salary) AS total_salary
+FROM employees
+GROUP BY department;
+
+
+select * from employees;
+
+-- PARTITION BY: Every row kept, with a running total per department
+SELECT department, emp_id, salary,
+       SUM(salary) OVER (PARTITION BY department) AS dept_total
+FROM employees;
+
+
+“GROUP BY must include all non‑aggregated columns in the SELECT clause to avoid ambiguity, because SQL needs a deterministic value for each selected column.”
+
+Feature	                  GROUP BY	                                                PARTITION BY
+Purpose	                  Aggregates rows into one output row per group	            Divides rows into groups but keeps all rows
+Used with	              Aggregate functions (SUM, COUNT, AVG)	                    Window functions (ROW_NUMBER, SUM() OVER, RANK)
+Row count	              Reduces rows	                                            Preserves all rows
+Clause	                  GROUP BY clause	                                        Inside OVER() clause
+
+WHERE  →  filters individual rows    →  runs BEFORE GROUP BY
+HAVING →  filters aggregated groups  →  runs AFTER  GROUP BY
+
+FROM → WHERE → GROUP BY → aggregate functions → HAVING → SELECT → ORDER BY
+
+1. Find departments with total salary > $500K
+
+SELECT emp_id, emp_name, department, SUM(salary) AS total_salary
+FROM employees
+GROUP BY emp_id, emp_name, department
+HAVING SUM(salary) > 100000;
+
+----find duplicates department
+SELECT department, COUNT(*) AS deptnum
+FROM employees
+GROUP BY department
+HAVING COUNT(*) > 1
+ORDER BY department DESC;
+
+--WHERE + HAVING together (filter rows first, then filter groups)
+SELECT department, AVG(salary) AS avg_salary
+FROM employees
+WHERE joining_date >= '2012-01-01'      -- only recent hires (row filter)
+GROUP BY department
+HAVING AVG(salary) > 10000           -- only high-paying depts (group filter)
+ORDER BY avg_salary DESC;
+
+select * from employees;
+
+Rule	                     Detail
+HAVING requires GROUP BY	 You can't use HAVING without grouping (technically you can — it treats the whole table as one group, bu rarely useful)
+Use aggregate functions	     HAVING conditions must reference aggregate expressions (SUM, COUNT, AVG, MIN, MAX)
+Can't use column aliases     HAVING total > 100 fails — use HAVING SUM(amount) > 100
+WHERE vs HAVING	              Use WHERE when possible — it's faster because it filters before aggregation, reducing the data GROUP BY processes
+
+
+
+
+-- SETUP: Create and populate the employees table
+CREATE OR REPLACE TABLE SAMPLE_TEMP.PUBLIC.employees (
+    emp_id INT PRIMARY KEY,
+    emp_name VARCHAR(50),
+    department VARCHAR(30),
+    salary INT,
+    joining_date DATE
+);
+
+INSERT INTO SAMPLE_TEMP.PUBLIC.employees VALUES
+(1,  'Alice',   'Engineering', 95000,  '2020-03-15'),
+(2,  'Bob',     'Engineering', 88000,  '2019-07-22'),
+(3,  'Carol',   'Engineering', 72000,  '2022-01-10'),
+(4,  'Dave',    'Sales',       65000,  '2021-06-01'),
+(5,  'Eve',     'Sales',       70000,  '2018-11-20'),
+(6,  'Frank',   'Sales',       62000,  '2023-04-05'),
+(7,  'Grace',   'HR',          58000,  '2017-09-12'),
+(8,  'Hank',    'HR',          61000,  '2020-02-28'),
+(9,  'Ivy',     'Marketing',   75000,  '2021-08-14'),
+(10, 'Jack',    'Marketing',   80000,  '2019-05-30'),
+(11, 'Karen',   'Marketing',   68000,  '2023-10-01'),
+(12, 'Leo',     'Engineering', 110000, '2016-01-18');
+
+SELECT * FROM employees;
+
+Task1:- Show each department and its total salary budget.
+
+select department, sum(salary) as toatal_salary from employees group by department order by toatal_salary desc;
+
+Task2: Show every employee row with the department total alongside it.
+
+select emp_id,emp_name,salary,sum(salary) over(partition by department) as total_salary from employees order by total_salary desc;
+
+Task3: Rank employees by salary inside their department. Highest = rank 1.
+
+select emp_id,emp_name,department,salary, dense_rank() over (partition by department  order by salary desc) as rn from employees  order by department, rn 
+
+Task4: Return ONLY the highest-paid employee from each department.
+
+select emp_id,emp_name,department,salary, dense_rank() over (partition by department  order by salary desc) as rn from employees QUALIFY RN=1  order by department, rn 
+
+Task5: Find departments where the average salary exceeds 70000.
+
+SELECT department,round(avg(salary)) as avgSalary ,count(*) as empCount from employees group by department 
+having avg(salary)>70000 order by avgSalary desc ;
+
+ Task6:-Show each employee, dept average, difference, and above/below status.
+SELECT emp_id, emp_name, department, salary,
+       ROUND(AVG(salary) OVER (PARTITION BY department), 2) AS dept_avg,
+       salary - ROUND(AVG(salary) OVER (PARTITION BY department), 2) AS diff_from_avg,
+       CASE
+           WHEN salary > AVG(salary) OVER (PARTITION BY department) THEN 'Above Average'
+           WHEN salary < AVG(salary) OVER (PARTITION BY department) THEN 'Below Average'
+           ELSE 'At Average'
+       END AS status
+FROM SAMPLE_TEMP.PUBLIC.employees
+ORDER BY department, salary DESC;
+
+TASK7:-For each employee ordered by joining_date within their department,
+     show running total within dept AND their % of the dept total.
+
+SELECT emp_id, emp_name, department, salary, joining_date,
+       SUM(salary) OVER (PARTITION BY department ORDER BY joining_date) AS dept_running_total,
+       SUM(salary) OVER (PARTITION BY department) AS dept_total,
+       ROUND(salary * 100.0 / SUM(salary) OVER (PARTITION BY department), 2) AS pct_of_dept
+FROM SAMPLE_TEMP.PUBLIC.employees
+ORDER BY department, joining_date;
+
+
+-- NEED                                    | USE
+-- ----------------------------------------|-------------------
+-- One summary row per group               | GROUP BY
+-- Filter groups after aggregation         | GROUP BY + HAVING
+-- Keep all rows + add group calculation   | PARTITION BY
+-- Rank/row number within groups           | PARTITION BY + RANK/ROW_NUMBER
+-- Running totals                          | ORDER BY inside OVER()
+-- Running totals per group                | PARTITION BY + ORDER BY inside OVER()
+-- Top-N per group                         | PARTITION BY + ROW_NUMBER + filter
+
+
+************************************************************
+
+
+--Key difference: NVL handles only the NULL case. NVL2 handles both NULL and NOT NULL cases.
+
+update employees set department =null where emp_id =11;
+-- NVL: Replace NULL with a default
+SELECT NVL(department, 'no department') FROM employees;
+
+-- NVL2: Return different values based on NULL/NOT NULL
+
+SELECT NVL2(department, 'has department', 'no department') FROM employees;
+
+-- CASE: Flexible conditions
+SELECT CASE WHEN salary > 90000 THEN 'High'
+            WHEN salary > 60000 THEN 'Mid'
+            ELSE 'Low' END AS band
+FROM employees;
+
+-- DECODE: Simple equality only
+SELECT DECODE(department, 'Engineering', 'ENG', 'Sales', 'SLS', 'OTHER') AS dept_code
+FROM employees;
+
+feature	         CASE	                                  DECODE
+Standard	     ANSI SQL (works everywhere)	          Oracle-specific (Snowflake also supports it)
+Syntax	         CASE WHEN condition THEN result END	  DECODE(expr, val1, result1, val2, result2, default)
+Conditions	     Any condition (>, <, LIKE, IN, etc.)	  Equality checks only (=)
+NULL handling	 CASE WHEN x IS NULL	                  DECODE treats NULL = NULL (matches NULLs)
+Readability	     Better for complex logic	              Compact for simple equality
+
+
+--Key difference: NVL handles only the NULL case. NVL2 handles both NULL and NOT NULL cases.
+
+update employees set department =null where emp_id =11;
+-- NVL: Replace NULL with a default
+SELECT NVL(department, 'no department') FROM employees;
+
+-- NVL2: Return different values based on NULL/NOT NULL
+
+SELECT NVL2(department, 'has department', 'no department') FROM employees;
+
+-- CASE: Flexible conditions
+SELECT CASE WHEN salary > 90000 THEN 'High'
+            WHEN salary > 60000 THEN 'Mid'
+            ELSE 'Low' END AS band
+FROM employees;
+
+-- DECODE: Simple equality only
+SELECT DECODE(department, 'Engineering', 'ENG', 'Sales', 'SLS', 'OTHER') AS dept_code
+FROM employees;
+
+feature	         CASE	                                  DECODE
+Standard	     ANSI SQL (works everywhere)	Oracle-specific (Snowflake also supports it)
+Syntax	      CASE WHEN condition THEN result END	DECODE(expr, val1, result1, val2, result2, default)
+Conditions	Any condition (>, <, LIKE, IN, etc.)	Equality checks only (=)
+NULL handling	CASE WHEN x IS NULL	DECODE treats NULL = NULL (matches NULLs)
+Readability	Better for complex logic	Compact for simple equality
+
+-- Find the 3rd highest salary (change N=3 to any value)
+
+SELECT emp_id,salary FROM (
+    SELECT emp_id,salary,
+           DENSE_RANK() OVER (ORDER BY salary DESC) AS rnk
+    FROM employees
+) sub
+WHERE rnk = 3;
+
+with cte as(
+select emp_id,salary,dense_rank() over(order by salary desc) as rn from employees
+)
+select * from cte where rn=3;
+
+
+select emp_id,salary,dense_rank() over(order by salary desc) as rn from employees
+qualify rn =3
+
+-- even empid
+ 
+select * from employees where mod(emp_id,2)=0 order by emp_id asc;
+
+question:-How to fetch only numeric characters from a string in Snowflake?
+
+SELECT REGEXP_REPLACE('123fgtr', '[^[:digit:]]', '') AS digitway;
+
+Q. How to convert a timestamp to date in Snowflake?
+Ans:
+To extract Date from Timestamp:
+select
+to_date ('2022 05 22 00:00:00’); 2022 05 22
+To extract Year, Month, Day from Timestamp:
+select year(
+to_date ('2022 05 22 00:00:00’)); 2022
+select month(
+to_date ('2022 05 22 00:00:00’)); 05
+select day(
+to_date ('2022 05 22 00:00:00’)); 22

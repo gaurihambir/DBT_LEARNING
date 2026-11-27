@@ -1,0 +1,89 @@
+Time Travel
+Time Travel lets you access historical data that was changed or deleted — query, clone, or restore it to a past state.
+-- Query data as it was 30 minutes ago
+SELECT * FROM orders AT(OFFSET => -1800);
+
+-- Query data at a specific timestamp
+SELECT * FROM orders AT(TIMESTAMP => '2026-04-12 10:00:00'::TIMESTAMP);
+
+-- Query data before a specific query ran
+SELECT * FROM orders BEFORE(STATEMENT => '<query_id>');
+
+Time Travel Retention
+Edition	               Default	               Maximum
+Standard	           1 day	               1 day
+Enterprise+	           1 day	               90 days
+Transient/Temporary tables	0 or 1 day	       1 day
+
+-- Set retention at table level
+CREATE TABLE orders (id INT) DATA_RETENTION_TIME_IN_DAYS = 30;
+
+-- Change retention on existing table
+ALTER TABLE orders SET DATA_RETENTION_TIME_IN_DAYS = 90;
+
+-- Set at schema/database level (applies to all objects inside)
+ALTER DATABASE mydb SET DATA_RETENTION_TIME_IN_DAYS = 14;
+
+
+DROP TABLE orders;
+
+-- Restore it!
+UNDROP TABLE orders;
+
+-- Works for schemas and databases too
+UNDROP SCHEMA my_schema;
+UNDROP DATABASE my_db;
+
+CREATE TABLE orders_snapshot CLONE orders AT(TIMESTAMP => '2026-04-01 00:00:00'::TIMESTAMP);
+
+Fail-Safe
+Fail-Safe is a non-accessible 7-day recovery period after Time Travel expires. Only Snowflake Support can recover data from Fail-Safe. You cannot query or access it yourself.
+
+
+Data lifecycle:
+
+  INSERT data
+      │
+      ├──── ACTIVE DATA (queryable, modifiable)
+      │         │
+      │         ▼ (data modified/deleted)
+      │
+      ├──── TIME TRAVEL (0-90 days) ← YOU can access
+      │         │
+      │         ▼ (Time Travel expires)
+      │
+      ├──── FAIL-SAFE (7 days) ← ONLY Snowflake Support can access
+      │         │
+      │         ▼ (Fail-Safe expires)
+      │
+      └──── DATA PERMANENTLY DELETED (gone forever)
+Q: What is Time Travel? A: A feature that lets you access historical data (up to 90 days) for querying, cloning, or restoring accidentally modified/deleted data.
+
+Q: What is Fail-Safe? A: A non-user-accessible 7-day recovery window after Time Travel expires. Only Snowflake Support can recover data from Fail-Safe.
+
+Q: Can you query data from Fail-Safe? A: No. Only Snowflake Support can access Fail-Safe data, and recovery is best-effort.
+
+Q: Do transient tables have Fail-Safe? A: No. Transient and temporary tables have zero Fail-Safe. Only permanent tables have Fail-Safe.
+
+Q: How do you restore a dropped table? A: UNDROP TABLE table_name; — works within the Time Travel retention period.
+
+Q: Does Time Travel cost money? A: Yes. Old micro-partitions are stored for the retention period, consuming storage credits.
+
+Q: What's the maximum total protection for a permanent table on Enterprise? A: 97 days (90 days Time Travel + 7 days Fail-Safe).
+
+Q: Can you set Time Travel to 0 days? A: Yes. DATA_RETENTION_TIME_IN_DAYS = 0 disables Time Travel. But permanent tables still have 7-day Fail-Safe.
+
+Q: How does Time Travel work internally? A: Snowflake micro-partitions are immutable. Any DML creates new micro-partitions. Old ones are retained for the Time Travel period, allowing Snowflake to reconstruct the table at any past point.
+ 
+ 
+ 
+                                      Time Travel	                        Fail-Safe
+Who can access?	                      You (queries, clone, undrop)	          Only Snowflake Support
+Duration	                          0 to 90 days (configurable)	         Always 7 days (fixed)
+Configurable?	                       Yes (DATA_RETENTION_TIME_IN_DAYS)	 No
+Query historical data?	               Yes (AT, BEFORE)	                      No
+Clone from it?	                        Yes	                                   No
+UNDROP?	                                Yes	                                     No
+Storage cost?	                       Yes (stores old micro-partitions)	        Yes
+Transient/Temp tables?	              0-1 day	                                 None (no Fail-Safe!)
+Permanent tables?	                  0-90 days	                                   7 days

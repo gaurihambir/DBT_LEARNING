@@ -1,0 +1,104 @@
+q. what is query Acceleration?
+
+Query Acceleration is a performance optimization feature that speeds up slow or heavy queries by using extra compute resources automatically.
+
+It offloads part of the query work (like large data scans) to serverless compute resources
+
+This allows queries to run faster without resizing your warehouse
+
+Think of it like this:
+
+Normally → your query runs only on your warehouse
+With Query Acceleration → Snowflake adds extra temporary power in the background for heavy parts of the query
+
+👉 Result: faster execution time, especially for large datasets
+
+How it Works
+Snowflake identifies parts of a query that can be parallelized
+It sends those parts to shared (serverless) compute resources
+These resources process data in parallel, reducing total runtime
+
+🔹 When is it Useful?
+
+Query Acceleration works best for:
+
+Large table scans
+Queries with filters or aggregations
+Ad-hoc or unpredictable workloads
+INSERT / SELECT / CTAS / COPY queries
+
+🔹 Key Benefits
+🚀 Faster query performance
+⚖️ No need to increase warehouse size
+💡 Handles outlier (slow) queries efficiently
+💰 Pay only when used (serverless billing)
+
+
+-- Enable with default scale factor (8)
+ALTER WAREHOUSE COMPUTE_WH SET
+  ENABLE_QUERY_ACCELERATION = true;
+
+-- Or set a custom scale factor (0 = unlimited)
+ALTER WAREHOUSE COMPUTE_WH SET
+  ENABLE_QUERY_ACCELERATION = true
+  QUERY_ACCELERATION_MAX_SCALE_FACTOR = 5;
+
+-- You can also enable it when creating a new warehouse
+CREATE WAREHOUSE my_wh WITH
+  ENABLE_QUERY_ACCELERATION = true
+  QUERY_ACCELERATION_MAX_SCALE_FACTOR = 8;
+
+-- To disable it
+ALTER WAREHOUSE COMPUTE_WH SET
+  ENABLE_QUERY_ACCELERATION = false;
+
+
+# What is QUERY_ACCELERATION_MAX_SCALE_FACTOR?
+The query acceleration scale factor determines how much compute resource will
+be provided to the warehouse.
+If we set the value to 1 then it will consume the same number of credits as the
+warehouse COMPUTE_WH.
+The default value is 8
+
+ALTER WAREHOUSE COMPUTE_WH SET
+ENABLE_QUERY_ACCELERATION = true
+QUERY_ACCELERATION_MAX_SCALE_FACTOR = 1; 
+
+# What is memory spillage ?
+When a warehouse runs out of memory while executing a query it moves the data
+to the disk of the warehouse. This is called memory spilling. If the disk of the
+warehouse is not sufficient then it will spill to cloud storage.
+Memory spillage is bad for query performance because it needs to write to disk
+and this slows down the processing of the query
+
+Common causes:
+
+Large JOINs, sorts, aggregations, or window functions
+Warehouse is too small for the data volume
+Inefficient queries (e.g., unnecessary ORDER BY, exploding joins)
+How to check: Look at these columns in QUERY_HISTORY:
+
+BYTES_SPILLED_TO_LOCAL_STORAGE
+BYTES_SPILLED_TO_REMOTE_STORAGE
+
+How to fix:
+
+Upsize the warehouse (more memory per node)
+Optimize the query (reduce data scanned, add filters early)
+Enable Query Acceleration to offload heavy scans
+
+
+SELECT
+query_id,
+SUBSTR(query_text, 1, 50) partial_query_text,
+user_name,
+warehouse_name,
+bytes_spilled_to_local_storage,
+bytes_spilled_to_remote_storage
+FROM snowflake.account_usage.query_history
+WHERE (bytes_spilled_to_local_storage > 0
+OR bytes_spilled_to_remote_storage > 0 )
+AND start_time::date > dateadd('days', -45, current_date)
+ORDER BY bytes_spilled_to_remote_storage,
+bytes_spilled_to_local_storage DESC
+LIMIT 10;

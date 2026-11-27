@@ -1,0 +1,437 @@
+-- ============================================================
+-- SNOWFLAKE STREAMS - COMPLETE GUIDE WITH EXAMPLES
+-- ============================================================
+-- A Stream is a CDC (Change Data Capture) object that tracks
+-- INSERT, UPDATE, DELETE changes on a table.
+-- It stores only an OFFSET (pointer), NOT actual data.
+-- ============================================================
+
+
+-- ============================================================
+-- 1. SETUP: Create Source Table
+-- ============================================================
+CREATE OR REPLACE TABLE employees (
+    id INT,
+    name VARCHAR,
+    department VARCHAR,
+    salary NUMBER
+);
+
+INSERT INTO employees VALUES
+(1, 'Rahul', 'Engineering', 80000),
+(2, 'Priya', 'Analytics', 70000),
+(3, 'Amit', 'Engineering', 90000),
+(4, 'Neha', 'HR', 60000),
+(5, 'Vikram', 'Analytics', 75000);
+
+SELECT * FROM employees;
+
+
+-- ============================================================
+-- 2. CREATE STREAM (Standard - Default)
+-- Tracks: INSERT, UPDATE, DELETE
+-- ============================================================
+CREATE OR REPLACE STREAM emp_stream ON TABLE employees;
+
+-- Stream is EMPTY right now (no changes since creation)
+SELECT * FROM emp_stream;
+-- Expected: 0 rows
+
+
+-- ============================================================
+-- 3. INSERT - Stream Captures New Rows
+-- ============================================================
+INSERT INTO employees VALUES
+(6, 'Sanjay', 'Engineering', 85000),
+(7, 'Kavita', 'HR', 65000);
+
+SELECT * FROM emp_stream;
+-- Expected Output:
+-- ID | NAME   | DEPARTMENT  | SALARY | METADATA$ACTION | METADATA$ISUPDATE
+-- 6  | Sanjay | Engineering | 85000  | INSERT          | FALSE
+-- 7  | Kavita | HR          | 65000  | INSERT          | FALSE
+
+
+-- ============================================================
+-- 4. UPDATE - Stream Shows DELETE(old) + INSERT(new)
+-- ============================================================
+UPDATE employees SET salary = 95000 WHERE name = 'Rahul';
+
+SELECT * FROM emp_stream;
+-- Expected Output:
+-- ID | NAME   | DEPARTMENT  | SALARY | METADATA$ACTION | METADATA$ISUPDATE
+-- 6  | Sanjay | Engineering | 85000  | INSERT          | FALSE
+-- 7  | Kavita | HR          | 65000  | INSERT          | FALSE
+-- 1  | Rahul  | Engineering | 95000  | INSERT          | TRUE    ← new value
+-- 1  | Rahul  | Engineering | 80000  | DELETE          | TRUE    ← old value
+--
+-- UPDATE = DELETE(old row) + INSERT(new row), both ISUPDATE = TRUE
+
+
+-- ============================================================
+-- 5. DELETE - Stream Shows DELETE
+-- ============================================================
+DELETE FROM employees WHERE name = 'Neha';
+
+SELECT * FROM emp_stream;
+-- Expected Output (cumulative since stream creation):
+-- ID | NAME   | DEPARTMENT  | SALARY | METADATA$ACTION | METADATA$ISUPDATE
+-- 6  | Sanjay | Engineering | 85000  | INSERT          | FALSE
+-- 7  | Kavita | HR          | 65000  | INSERT          | FALSE
+-- 1  | Rahul  | Engineering | 95000  | INSERT          | TRUE
+-- 1  | Rahul  | Engineering | 80000  | DELETE          | TRUE
+-- 4  | Neha   | HR          | 60000  | DELETE          | FALSE
+
+
+-- ============================================================
+-- 6. CONSUME THE STREAM (DML advances offset)
+-- SELECT alone does NOT advance the offset
+-- Only DML (INSERT INTO, MERGE, CTAS) advances it
+-- ============================================================
+CREATE OR REPLACE TABLE emp_audit (
+    id INT,
+    name VARCHAR,
+    department VARCHAR,
+    salary NUMBER,
+    action VARCHAR,
+    is_update BOOLEAN,
+    captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+INSERT INTO emp_audit (id, name, department, salary, action, is_update)
+SELECT id, name, department, salary,
+       METADATA$ACTION,
+       METADATA$ISUPDATE
+FROM emp_stream;
+
+-- Stream is NOW EMPTY (offset advanced)
+SELECT * FROM emp_stream;
+-- Expected: 0 rows
+
+-- Audit table has all changes
+SELECT * FROM emp_audit;
+
+
+-- ============================================================
+-- 7. NET EFFECT (Standard Stream - Delta Behavior)
+-- If INSERT + DELETE happens before consuming,
+-- they CANCEL OUT in the stream
+-- ============================================================
+CREATE OR REPLACE STREAM emp_stream2 ON TABLE employees;
+
+INSERT INTO employees VALUES (8, 'Ravi', 'Sales', 70000);
+DELETE FROM employees WHERE id = 8;
+
+SELECT * FROM emp_stream2;
+-- Expected: 0 rows!
+-- INSERT + DELETE cancel out = net effect is nothing
+
+
+-- ============================================================
+-- 8. APPEND-ONLY STREAM
+-- Tracks ONLY INSERTs (ignores UPDATE and DELETE)
+-- ============================================================
+CREATE OR REPLACE STREAM emp_append_stream
+    ON TABLE employees
+    APPEND_ONLY = TRUE;
+
+INSERT INTO employees VALUES (9, 'Pooja', 'Marketing', 72000);
+UPDATE employees SET salary = 100000 WHERE name = 'Amit';
+DELETE FROM employees WHERE name = 'Vikram';
+
+SELECT * FROM emp_append_stream;
+-- Expected Output:
+-- ID | NAME  | DEPARTMENT | SALARY | METADATA$ACTION | METADATA$ISUPDATE
+-- 9  | Pooja | Marketing  | 72000  | INSERT          | FALSE
+--
+-- Only the INSERT is captured. UPDATE and DELETE are IGNORED.
+
+
+-- ============================================================
+-- 9. STANDARD vs APPEND-ONLY - Side by Side
+-- ============================================================
+CREATE OR REPLACE TABLE demo_t (id INT, name VARCHAR);
+CREATE OR REPLACE STREAM std_stream ON TABLE demo_t;
+CREATE OR REPLACE STREAM app_stream ON TABLE demo_t APPEND_ONLY = TRUE;
+
+INSERT INTO demo_t VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie');
+DELETE FROM demo_t WHERE id = 1;
+UPDATE demo_t SET name = 'Bobby' WHERE id = 2;
+
+-- Standard Stream (net delta)
+SELECT id, name, METADATA$ACTION, METADATA$ISUPDATE FROM std_stream ORDER BY id, METADATA$ACTION;
+-- Expected:
+-- 2 | Bobby   | INSERT | TRUE   (new value)
+-- 2 | Bob     | DELETE | TRUE   (old value)
+-- 3 | Charlie | INSERT | FALSE
+-- (id=1 cancelled out: inserted then deleted)
+
+-- Append-Only Stream (inserts only)
+SELECT id, name, METADATA$ACTION, METADATA$ISUPDATE FROM app_stream ORDER BY id;
+-- Expected:
+-- 1 | Alice   | INSERT | FALSE
+-- 2 | Bob     | INSERT | FALSE
+-- 3 | Charlie | INSERT | FALSE
+-- (All 3 inserts shown. Delete and update ignored)
+
+
+-- ============================================================
+-- 10. CONSUME STREAM WITH MERGE (Production Pattern)
+-- ============================================================
+CREATE OR REPLACE TABLE employees_prod (
+    id INT, name VARCHAR, department VARCHAR, salary NUMBER
+);
+
+INSERT INTO employees_prod SELECT id, name, department, salary FROM employees;
+
+CREATE OR REPLACE STREAM emp_merge_stream ON TABLE employees;
+
+-- Make various changes
+INSERT INTO employees VALUES (10, 'Deepak', 'Finance', 88000);
+UPDATE employees SET salary = 110000 WHERE name = 'Amit';
+DELETE FROM employees WHERE name = 'Kavita';
+
+-- View what stream captured
+SELECT id, name, salary, METADATA$ACTION, METADATA$ISUPDATE
+FROM emp_merge_stream ORDER BY id;
+
+-- MERGE into production table
+MERGE INTO employees_prod p
+USING (
+    SELECT id, name, department, salary,
+           METADATA$ACTION AS action,
+           METADATA$ISUPDATE AS is_update
+    FROM emp_merge_stream
+) s ON p.id = s.id
+WHEN MATCHED AND s.action = 'DELETE' AND s.is_update = FALSE
+    THEN DELETE
+WHEN MATCHED AND s.action = 'INSERT' AND s.is_update = TRUE
+    THEN UPDATE SET p.name = s.name, p.department = s.department, p.salary = s.salary
+WHEN NOT MATCHED AND s.action = 'INSERT'
+    THEN INSERT (id, name, department, salary)
+    VALUES (s.id, s.name, s.department, s.salary);
+
+-- Stream is now empty
+SELECT * FROM emp_merge_stream;
+-- Expected: 0 rows
+
+-- Production table is in sync
+SELECT * FROM employees_prod ORDER BY id;
+
+
+-- ============================================================
+-- 11. STREAM + TASK (Automated Pipeline)
+-- ============================================================
+CREATE OR REPLACE STREAM order_stream ON TABLE employees;
+
+CREATE OR REPLACE TABLE change_log (
+    emp_id INT,
+    emp_name VARCHAR,
+    action VARCHAR,
+    logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE TASK process_changes
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '1 MINUTE'
+    WHEN SYSTEM$STREAM_HAS_DATA('order_stream')
+AS
+    INSERT INTO change_log (emp_id, emp_name, action)
+    SELECT id, name, METADATA$ACTION
+    FROM order_stream;
+
+-- Start the task (tasks are created in SUSPENDED state)
+ALTER TASK process_changes RESUME;
+
+-- Now any INSERT/UPDATE/DELETE on employees
+-- will be automatically captured and logged every minute!
+
+-- Test it:
+INSERT INTO employees VALUES (11, 'Meera', 'Design', 78000);
+
+-- Wait ~1 minute, then check:
+-- SELECT * FROM change_log;
+
+-- Suspend the task when done
+-- ALTER TASK process_changes SUSPEND;
+
+
+-- ============================================================
+-- 12. CHECK STREAM STATUS & STALENESS
+-- ============================================================
+SHOW STREAMS;
+
+-- Check if stream has unconsumed data
+SELECT SYSTEM$STREAM_HAS_DATA('emp_merge_stream');
+-- Returns TRUE or FALSE
+
+-- Describe stream details
+DESCRIBE STREAM emp_merge_stream;
+
+
+-- ============================================================
+-- 13. MULTIPLE STREAMS ON SAME TABLE
+-- Each stream has its OWN offset (independent)
+-- ============================================================
+CREATE OR REPLACE TABLE shared_table (id INT, val VARCHAR);
+CREATE OR REPLACE STREAM stream_a ON TABLE shared_table;
+CREATE OR REPLACE STREAM stream_b ON TABLE shared_table;
+
+INSERT INTO shared_table VALUES (1, 'hello');
+
+-- Both streams see the same change
+SELECT * FROM stream_a;
+-- 1 | hello | INSERT | FALSE
+
+SELECT * FROM stream_b;
+-- 1 | hello | INSERT | FALSE
+
+-- Consume ONLY stream_a
+CREATE TEMPORARY TABLE _consume_a AS
+SELECT * FROM stream_a;
+
+-- stream_a is now empty (offset advanced)
+SELECT * FROM stream_a;
+-- 0 rows
+
+-- stream_b STILL has the data (independent offset)
+SELECT * FROM stream_b;
+-- 1 | hello | INSERT | FALSE
+
+
+-- ============================================================
+-- 14. STREAM ON VIEWS
+-- ============================================================
+CREATE OR REPLACE VIEW eng_employees AS
+    SELECT id, name, salary FROM employees WHERE department = 'Engineering';
+
+-- Enable change tracking on the view (required for streams on views)
+ALTER VIEW eng_employees SET CHANGE_TRACKING = TRUE;
+
+CREATE OR REPLACE STREAM eng_stream ON VIEW eng_employees;
+
+INSERT INTO employees VALUES (12, 'Rohan', 'Engineering', 92000);
+INSERT INTO employees VALUES (13, 'Sara', 'Marketing', 68000);
+
+SELECT * FROM eng_stream;
+-- Expected: Only Rohan appears (Engineering department only)
+-- Sara is filtered out by the view
+
+
+-- ============================================================
+-- 15. CHANGES CLAUSE (Read-Only Alternative)
+-- Does NOT advance offset. Good for ad-hoc inspection.
+-- ============================================================
+ALTER TABLE employees SET CHANGE_TRACKING = TRUE;
+
+-- See all changes in last 5 minutes
+SELECT *
+FROM employees
+    CHANGES (INFORMATION => DEFAULT)
+    AT (OFFSET => -300);
+
+
+-- ============================================================
+-- 16. PRACTICAL: Full ELT Pipeline
+-- raw_data → stream → task → clean_data
+-- ============================================================
+CREATE OR REPLACE TABLE raw_events (
+    event_id INT,
+    event_type VARCHAR,
+    payload VARIANT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE TABLE processed_events (
+    event_id INT,
+    event_type VARCHAR,
+    user_id VARCHAR,
+    action VARCHAR,
+    processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE OR REPLACE STREAM event_stream ON TABLE raw_events;
+
+CREATE OR REPLACE TASK process_events
+    WAREHOUSE = COMPUTE_WH
+    SCHEDULE = '2 MINUTE'
+    WHEN SYSTEM$STREAM_HAS_DATA('event_stream')
+AS
+    INSERT INTO processed_events (event_id, event_type, user_id, action)
+    SELECT
+        event_id,
+        event_type,
+        payload:user_id::VARCHAR,
+        payload:action::VARCHAR
+    FROM event_stream
+    WHERE METADATA$ACTION = 'INSERT';
+
+ALTER TASK process_events RESUME;
+
+-- Insert raw JSON events
+INSERT INTO raw_events (event_id, event_type, payload) VALUES
+(1, 'click', PARSE_JSON('{"user_id":"U101","action":"view_page","page":"home"}')),
+(2, 'purchase', PARSE_JSON('{"user_id":"U102","action":"buy","item":"laptop"}')),
+(3, 'click', PARSE_JSON('{"user_id":"U103","action":"view_page","page":"cart"}'));
+
+-- After ~2 minutes, processed_events will have:
+-- EVENT_ID | EVENT_TYPE | USER_ID | ACTION
+-- 1        | click      | U101    | view_page
+-- 2        | purchase   | U102    | buy
+-- 3        | click      | U103    | view_page
+
+-- Check results after task runs:
+-- SELECT * FROM processed_events;
+
+-- Suspend task when done
+-- ALTER TASK process_events SUSPEND;
+
+
+-- ============================================================
+-- SUMMARY CHEAT SHEET
+-- ============================================================
+-- Stream Type     | Tracks          | Use Case
+-- Standard        | INSERT/UPDATE/DELETE (net delta) | General CDC, MERGE pipelines
+-- Append-Only     | INSERT only     | ELT, log ingestion, simple loads
+-- Insert-Only     | INSERT only (external tables) | External table file tracking
+--
+-- Key Rules:
+-- 1. SELECT on stream → does NOT advance offset
+-- 2. DML using stream → ADVANCES offset (INSERT INTO, MERGE, CTAS)
+-- 3. UPDATE appears as DELETE(old) + INSERT(new) with ISUPDATE=TRUE
+-- 4. Standard stream shows NET CHANGE (insert+delete = cancelled)
+-- 5. Append-only shows ALL inserts even if row was later deleted
+-- 6. Create separate stream per consumer
+-- 7. Consume before STALE_AFTER or stream becomes stale
+-- 8. SYSTEM$STREAM_HAS_DATA() checks if stream has new data
+
+
+-- ============================================================
+-- CLEANUP (uncomment to run)
+-- ============================================================
+-- ALTER TASK process_changes SUSPEND;
+-- ALTER TASK process_events SUSPEND;
+-- DROP STREAM IF EXISTS emp_stream;
+-- DROP STREAM IF EXISTS emp_stream2;
+-- DROP STREAM IF EXISTS emp_append_stream;
+-- DROP STREAM IF EXISTS std_stream;
+-- DROP STREAM IF EXISTS app_stream;
+-- DROP STREAM IF EXISTS emp_merge_stream;
+-- DROP STREAM IF EXISTS order_stream;
+-- DROP STREAM IF EXISTS stream_a;
+-- DROP STREAM IF EXISTS stream_b;
+-- DROP STREAM IF EXISTS eng_stream;
+-- DROP STREAM IF EXISTS event_stream;
+
+
+
+# What is change tracking on a table? When should it be used
+instead of streams ?
+Change tracking is an alternate method of capturing changes to a table. It is
+different from streams and offers a few advantages over streams.
+We can enable it with the
+Advantages of change tracking over streams:
+• We can select changes between a time period.
+• Inserting data does not cause the rows to get emptied
+alter table customer set change_tracking =TRUE
+Change tracking cannot be used for external tables

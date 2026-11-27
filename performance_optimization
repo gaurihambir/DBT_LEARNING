@@ -1,0 +1,69 @@
+-- Or check via SQL
+SELECT
+    query_id,
+    query_text,
+    total_elapsed_time / 1000 AS elapsed_sec,
+    bytes_scanned / (1024*1024*1024) AS gb_scanned,
+    rows_produced,
+    partitions_scanned,
+    partitions_total,
+    percentage_scanned_from_cache,
+    bytes_spilled_to_local_storage,
+    bytes_spilled_to_remote_storage,
+    compilation_time,
+    execution_time,
+    queuing_time,
+    warehouse_name,
+    warehouse_size
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE query_id = '<your_query_id>';
+  
+
+Column	            What It Shows	             Healthy Value	            Problem If	                 Next Step
+queuing_sec	        Time waiting for warehouse	 0	                        > 5 sec	                     Scale OUT (add clusters)
+compilation_sec	    Time parsing/optimizing SQL	< 2 sec	                    > 10 sec	                 Simplify SQL, reduce CTEs/subqueries
+execution_sec	    Actual query run time	    Depends	                   Majority of total_sec	     Check pruning, spill, joins below
+total_sec	        End-to-end time	            Depends	                    Higher than expected	      Investigate components above
+partitions_scanned	Micro-partitions read	    Low	                         Close to total	             Add CLUSTER BY on filter columns
+partitions_total	Total micro-partitions	—	—	Baseline reference
+pruning_pct	        % of data skipped	         > 90%	                    < 50%	                     Add CLUSTER BY, fix WHERE clause
+spill_local_gb	    Spill to SSD	               0	                    > 0	                         Scale UP (bigger warehouse)
+spill_remote_gb	    Spill to remote storage	           0	                    > 0	                         Definitely scale UP — very slow
+data_scanned_gb	   Total data read	              Low	                   Unexpectedly high	            SELECT fewer columns, add WHERE
+rows_produced	Output rows	                     Expected count	             Billions (unexpected)	         Fix JOIN (cartesian/duplicate keys)
+ssd_cache_pct	% read from warehouse SSD	         100%	                  0%	                        Warehouse was cold (suspended/resized)
+
+Interview Answer Template
+"When a query is slow, I follow a systematic approach:
+
+First, I check the Query Profile to identify the bottleneck operator (TableScan, Join, Sort, etc).
+
+Second, I check queuing time — if high, it's a concurrency problem and I scale OUT with multi-cluster warehouses.
+
+Third, I check spilling — if data spills to remote storage, the warehouse is too small and I scale UP.
+
+Fourth, I check pruning — if partitions scanned is close to total, the data isn't well-clustered. I add CLUSTER BY on the filter columns.
+
+Fifth, I look at the SQL itself — SELECT *, exploding JOINs, functions in WHERE clause, unnecessary ORDER BY, UNION instead of UNION ALL.
+
+Finally, I check caching — was the result or SSD cache used? If not, why?
+
+The fix depends on the root cause: queuing → scale out, spilling → scale up, bad pruning → cluster by, bad SQL → rewrite query."
+
+
+total_sec is high
+  │
+  ├── queuing_sec high?     → SCALE OUT (more clusters)
+  │
+  ├── spill_remote_gb > 0?  → SCALE UP (bigger warehouse)
+  │
+  ├── pruning_pct < 50%?    → ADD CLUSTER BY on filter columns
+  │
+  ├── rows_produced >>> expected? → FIX JOIN (check duplicates)
+  │
+  ├── data_scanned_gb high? → REMOVE SELECT *, add WHERE filters
+  │
+  ├── ssd_cache_pct = 0%?   → Keep warehouse running, avoid suspend
+  │
+  └── compilation_sec high? → SIMPLIFY SQL (reduce nested queries)
+

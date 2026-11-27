@@ -1,0 +1,164 @@
+Q.Explain tables in snowfalke in details?
+
+1.PARMANENT TABLE
+Feature	Detail
+Time Travel	Up to 90 days (Enterprise+), 1 day (Standard)
+Fail-safe	7 days (after Time Travel expires)
+Storage	Highest (data + Time Travel + Fail-safe)
+Use case	Production data, critical business data
+
+CREATE TABLE customers (customer_id INT,name VARCHAR,email VARCHAR);
+
+2.TRANSIENT TABLE
+
+Feature	Detail
+Time Travel	0 or 1 day only
+Fail-safe	None (0 days)
+Storage	Lower than permanent
+Use case	Staging, ETL intermediate data, data you can re-create
+
+CREATE TRANSIENT TABLE staging_data (id INT,raw_text VARCHAR);
+
+3. Temporary Table
+
+Exists only for the duration of the session. Dropped automatically when session ends.
+CREATE TEMPORARY TABLE temp_results (
+    id INT,
+    score FLOAT
+);
+-- OR
+CREATE TEMP TABLE temp_results (...);
+
+Feature	Detail
+Time Travel	0 or 1 day (within session only)
+Fail-safe	None
+Visibility	Only the session that created it
+Storage	Lowest
+Use case	Session-specific calculations, intermediate query results
+
+
+4. External Table
+
+Reads data from external cloud storage (S3, Azure Blob, GCS) without loading it into Snowflake.
+
+CREATE EXTERNAL TABLE ext_logs (
+    filename VARCHAR AS METADATA$FILENAME,
+    data VARIANT AS (value:c1::VARCHAR)
+)
+LOCATION = @my_s3_stage
+FILE_FORMAT = (TYPE = PARQUET);
+
+Feature	Detail
+Data stored in	External cloud storage (not Snowflake)
+Read-only	Yes (cannot INSERT/UPDATE/DELETE)
+Time Travel	No
+Fail-safe	No
+Performance	Slower than native tables
+Use case	Data lake queries, infrequent access data
+
+5. Dynamic Table
+Automatically materializes results of a query. Snowflake keeps it refreshed.
+A dynamic table is a declarative, auto-refreshing table defined by a query. You tell Snowflake what the result should look like and how fresh it should be. Snowflake handles the when and how to refresh.
+
+Replaces: Streams + Tasks + MERGE pipelines with a single CREATE DYNAMIC TABLE statement.
+
+CREATE OR REPLACE DYNAMIC TABLE clean_orders
+    TARGET_LAG = '5 minutes'
+    WAREHOUSE = COMPUTE_WH
+AS
+    SELECT
+        o.order_id,
+        o.customer_id,
+        c.name AS customer_name,
+        c.city,
+        c.segment,
+        o.product_id,
+        o.quantity,
+        o.price,
+        o.quantity * o.price AS total_amount,
+        o.order_date
+    FROM raw_orders o
+    JOIN raw_customers c ON o.customer_id = c.customer_id;
+
+    CREATE OR REPLACE DYNAMIC TABLE customer_summary
+    TARGET_LAG = '10 minutes'
+    WAREHOUSE = COMPUTE_WH
+AS
+    SELECT
+        customer_id,
+        customer_name,
+        city,
+        segment,
+        COUNT(order_id) AS total_orders,
+        SUM(total_amount) AS total_spent,
+        AVG(total_amount) AS avg_order_value,
+        MAX(order_date) AS last_order_date
+    FROM clean_orders
+    GROUP BY customer_id, customer_name, city, segment;
+
+    raw_orders ──┐
+             ├──→ clean_orders (5 min) ──→ customer_summary (10 min)
+raw_customers┘
+
+
+CREATE OR REPLACE DYNAMIC TABLE segment_report
+    TARGET_LAG = DOWNSTREAM
+    WAREHOUSE = COMPUTE_WH
+AS
+    SELECT
+        segment,
+        COUNT(*) AS customer_count,
+        SUM(total_orders) AS total_orders,
+        SUM(total_spent) AS total_revenue,
+        AVG(avg_order_value) AS avg_order_value
+    FROM customer_summary
+    GROUP BY segment;
+
+
+    TARGET_LAG = DOWNSTREAM means: "Only refresh when a downstream table needs me." Since nothing is downstream of segment_report, it refreshes when customer_summary refreshes.
+
+    What happens:
+
+Snowflake immediately materializes the JOIN result
+Every 5 minutes, it checks if raw_orders or raw_customers changed
+If yes → automatically refreshes clean_orders
+If no → does nothing (saves credits)
+
+Feature	Detail
+Auto-refresh	Yes (based on TARGET_LAG)
+Declarative	Define the what, Snowflake handles the when
+Replaces	Streams + Tasks pipelines
+Use case	Continuous data transformation, real-time aggregations
+
+Monitor Dynamic Tables:-
+-- Check refresh history
+SELECT *
+FROM TABLE(INFORMATION_SCHEMA.DYNAMIC_TABLE_REFRESH_HISTORY())
+ORDER BY refresh_end_time DESC
+LIMIT 20;
+
+-- Check current state
+SHOW DYNAMIC TABLES;
+
+-- Manual refresh (don't wait for schedule)
+ALTER DYNAMIC TABLE customer_summary REFRESH;
+
+-- Suspend auto-refresh
+ALTER DYNAMIC TABLE customer_summary SUSPEND;
+
+-- Resume auto-refresh
+ALTER DYNAMIC TABLE customer_summary RESUME;
+
+
+Refresh Modes:-
+Mode	Behavior
+AUTO (default)	Snowflake picks best mode at creation time
+INCREMENTAL	Only processes changed rows (fast, low cost)
+FULL	Re-runs entire query (needed for complex SQL)
+
+CREATE DYNAMIC TABLE my_dt
+    TARGET_LAG = '10 minutes'
+    WAREHOUSE = COMPUTE_WH
+    REFRESH_MODE = INCREMENTAL   -- explicitly set
+AS
+    SELECT ...;

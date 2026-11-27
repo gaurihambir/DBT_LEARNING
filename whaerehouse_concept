@@ -1,0 +1,107 @@
+Q.Difference between scaling UP vs scaling OUT?
+
+Scaling UP (Vertical) — Bigger Warehouse
+Change the warehouse size (XS → S → M → L → XL → ... 6XL).
+
+ALTER WAREHOUSE my_wh SET WAREHOUSE_SIZE = 'XLARGE';
+
+Aspect	Detail
+What changes-More compute power (CPU, memory) per node
+When to use -	Single query is slow or complex (big joins, sorts, heavy transforms)
+Effect	-Faster individual queries
+Cost	-Credits double with each size up (L = 2× M)
+
+Use when: "My query takes 10 minutes and I need it faster."
+
+Scaling OUT (Horizontal) — Multi-Cluster Warehouse
+Add more clusters (copies) of the same warehouse using Multi-Cluster.
+ALTER WAREHOUSE my_wh SET
+  MIN_CLUSTER_COUNT = 1
+  MAX_CLUSTER_COUNT = 5
+  SCALING_POLICY = 'STANDARD';  -- or 'ECONOMY';
+
+Aspect-Detail
+What changes	-More identical warehouse clusters run in parallel
+When to use	-Many concurrent users/queries causing queuing
+Effect	-More queries run simultaneously, less queuing
+Cost	-Each cluster costs the same as the original warehouse
+
+Use when: "100 users are running queries and they're stuck in queue."
+
+Parameters                               Scale UP	               Scale OUT
+Problem it solves	                     Slow query	               Too many concurrent queries
+What changes	                         Warehouse size (XS→XL)	   Number of clusters (1→10)
+Direction	                             Vertical	               Horizontal
+Helps single query?	                     Yes	                   No
+Helps concurrency?	                     No	                       Yes
+Auto-scaling?	                         No (manual)	           Yes (multi-cluster auto-scales)
+Edition required	                     Standard	               Enterprise+ (for multi-cluster)
+
+Policy	Behavior
+STANDARD	Add cluster as soon as a query is queued. Shut down after 2-3 mins idle. Favors performance.
+ECONOMY	Add cluster only after queue lasts 6+ mins. Favors cost savings.
+
+
+ECONOMY Policy — Step by Step
+How it decides to ADD a cluster:
+A query enters the queue (waiting because all clusters are busy)
+Snowflake starts a timer
+If the queue persists for 6 consecutive minutes → a new cluster is added
+If the queue clears before 6 minutes → NO new cluster is added
+
+How it decides to REMOVE a cluster:
+A cluster is shut down only after it has been idle for 5-6 consecutive minutes
+It waits longer than STANDARD to ensure the cluster isn't needed again soon
+
+Timeline Example:
+text
+0:00  - 50 queries hit warehouse, all clusters busy, queries start queuing
+0:01  - Queue still exists... waiting
+0:03  - Queue still exists... waiting
+0:06  - 6 minutes passed! → NEW CLUSTER SPINS UP (takes ~30-60 sec)
+0:07  - New cluster starts processing queued queries
+...
+0:20  - Load drops, new cluster becomes idle
+0:26  - Idle for 6 mins → cluster shuts down
+
+
+Compare with STANDARD:
+Standard:-Add cluster when	-Immediately when query is queued
+Remove cluster when	-After 2-3 min idle
+Favors	Performance -(fast response)
+
+economy:-
+Standard:-Add cluster when	-After 6 min of continuous queuing
+Remove cluster when	-After 5-6 min idle
+Favors	Performance -(Cost savings (fewer clusters))
+
+
+When to use ECONOMY:
+Non-urgent/batch workloads where waiting 6 min is acceptable
+Cost-sensitive environments
+Overnight ETL jobs or reports with no real-time SLA
+
+When NOT to use ECONOMY:
+Real-time dashboards
+Interactive user queries (users won't tolerate 6 min waits)
+Time-critical pipelines
+Bottom line: ECONOMY saves money by tolerating short queues. STANDARD prioritizes speed by scaling out immediately.
+
+
+scenario:- if  query run on small and middle of its change warehouse MEDIUM then old query run on small and new query run on cahnged warehouse.
+
+USE WAREHOUSE small_wh;           -- using SMALL
+SELECT * FROM customer WHERE id=4; -- starts on SMALL
+ALTER WAREHOUSE small_wh SET SIZE='XLARGE';  -- resi↑ Running query stays on SMALL (old nod↑ New cluster nodes spin up for XLARGE
+Query finishes — it ran entirely on SMALL
+SELECT * FROM customer WHERE id=5; -- THIS runs on XLARGE
+
+
+Syntax:-
+CREATE WAREHOUSE my_wh WITH
+  WAREHOUSE_SIZE = 'MEDIUM'
+  MAX_CLUSTER_COUNT = 3
+  MIN_CLUSTER_COUNT = 1
+  SCALING_POLICY = 'STANDARD'
+  AUTO_SUSPEND = 300
+  AUTO_RESUME = TRUE;

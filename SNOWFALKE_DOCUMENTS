@@ -1,0 +1,531 @@
+-- ============================================================
+-- SNOWFLAKE INTERVIEW Q&A — 5 YEARS EXPERIENCE
+-- ============================================================
+
+-- ============================================================
+-- Q1: SNOWFLAKE ARCHITECTURE
+-- ============================================================
+-- Q: Explain Snowflake's 3-layer architecture.
+-- A:
+--   1. Cloud Services Layer — handles authentication, metadata,
+--      query parsing, optimization, access control, infrastructure mgmt.
+--   2. Compute Layer (Virtual Warehouses) — independent MPP clusters
+--      that execute queries. Each warehouse has its own SSD cache.
+--      Warehouses can scale up (size) and scale out (multi-cluster).
+--   3. Storage Layer — centralized, columnar, compressed storage on
+--      cloud object storage (S3/Azure Blob/GCS). Data stored in
+--      micro-partitions. Decoupled from compute → pay separately.
+--
+-- KEY POINT: Compute and storage are fully decoupled — you can scale
+-- each independently. Multiple warehouses can query the same data
+-- simultaneously without contention.
+
+-- ============================================================
+-- Q2: MICRO-PARTITIONS
+-- ============================================================
+-- Q: What are micro-partitions? How are they different from traditional partitions?
+
+✅ What Are Micro‑Partitions in Snowflake?
+Micro‑partitions are Snowflake’s automatic, internal data storage units.
+
+Each micro‑partition stores ~50 MB to 500 MB of compressed data
+Data is stored in columnar format
+Created automatically when data is loaded
+Users do not manage them
+
+-- A:
+--   - Contiguous units of storage, 50-500 MB uncompressed (smaller compressed)
+--   - Automatically created as data is loaded — NO manual partition management
+--   - Data stored in columnar format within each micro-partition
+--   - Snowflake tracks metadata per micro-partition:
+--       → range of values per column
+--       → number of distinct values
+--       → NULL count
+--   - This metadata enables PRUNING: Snowflake skips micro-partitions
+--     that don't match query predicates
+--
+-- TRADITIONAL vs SNOWFLAKE:
+--   Traditional: static, user-defined, prone to skew, maintenance overhead
+--   Snowflake:   automatic, uniform size, no skew, zero maintenance
+
+-- ============================================================
+-- Q3: CLUSTERING KEYS
+-- ============================================================
+-- Q: When would you define a clustering key? What are best practices?
+-- A:
+--   USE WHEN:
+--     - Table is multi-TB with millions of micro-partitions
+--     - Queries are running slower over time due to DML
+--     - High clustering depth (check with SYSTEM$CLUSTERING_INFORMATION)
+--
+--   BEST PRACTICES:
+--     - Max 3-4 columns per key
+--     - Order from LOW to HIGH cardinality
+--     - Use expressions to reduce cardinality (e.g. TO_DATE(timestamp_col))
+--     - Best for tables queried frequently but updated infrequently
+--
+--   COST: Reclustering consumes credits + extra storage (old micro-partitions
+--         retained for Time Travel + Fail-safe)
+
+ALTER TABLE my_table CLUSTER BY (region, TO_DATE(event_ts));
+SELECT SYSTEM$CLUSTERING_INFORMATION('my_table', '(region, TO_DATE(event_ts))');
+
+-- ============================================================
+-- Q4: VIRTUAL WAREHOUSES & SCALING
+-- ============================================================
+-- Q: Difference between scaling UP vs scaling OUT?
+-- A:
+--   SCALE UP (resize):  Increase warehouse size (S→M→L→XL)
+--     → Better for complex/slow queries, large scans, data loading
+--     → More compute per query
+--
+--   SCALE OUT (multi-cluster): Add more clusters (1→2→3...10)
+--     → Better for CONCURRENCY — many users/queries at same time
+--     → Each cluster = same size, handles separate queries
+--
+--   MULTI-CLUSTER MODES:
+--     Maximized: all clusters always running (max = min)
+--     Auto-scale: clusters start/stop dynamically based on load
+--
+--   SCALING POLICIES:
+--     Standard (default): favors starting clusters quickly, prevents queuing
+--     Economy: waits until 6 min of work queued, conserves credits
+
+CREATE WAREHOUSE my_wh WITH
+  WAREHOUSE_SIZE = 'MEDIUM'
+  MAX_CLUSTER_COUNT = 3
+  MIN_CLUSTER_COUNT = 1
+  SCALING_POLICY = 'STANDARD'
+  AUTO_SUSPEND = 300
+  AUTO_RESUME = TRUE;
+
+-- ============================================================
+-- Q5: CACHING LAYERS
+-- ============================================================
+-- Q: Explain the 3 caching layers in Snowflake.
+-- A:
+--   1. RESULT CACHE (Cloud Services Layer)
+--      - Stores results of every query for 24 hours
+--      - Shared across ALL warehouses and users
+--      - Reused if: same query + underlying data unchanged
+--      - FREE — no warehouse needed
+--
+--   2. LOCAL DISK CACHE (Compute Layer / Warehouse SSD)
+--      - Caches raw table data on warehouse SSD
+--      - Specific to each warehouse
+--      - Lost when warehouse is suspended
+--      - Tip: don't auto-suspend too aggressively for BI workloads
+--
+--   3. METADATA CACHE (Cloud Services Layer)
+--      - MIN, MAX, COUNT, NULL count per micro-partition
+--      - Used for queries like SELECT COUNT(*) FROM table
+--      - No warehouse needed for metadata-only queries
+
+-- Check cache hit ratio:
+SELECT warehouse_name,
+    SUM(bytes_scanned) AS total_scanned,
+    SUM(bytes_scanned * percentage_scanned_from_cache) / SUM(bytes_scanned) AS cache_hit_ratio
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD('month', -1, CURRENT_TIMESTAMP()) AND bytes_scanned > 0
+GROUP BY 1 ORDER BY 3;
+
+-- ============================================================
+-- Q6: TIME TRAVEL & FAIL-SAFE
+-- ============================================================
+-- Q: Explain Time Travel and Fail-safe. What are the retention periods?
+-- A:
+--   TIME TRAVEL:
+--     - Access historical data that was changed/deleted
+--     - Standard Edition: 0-1 day
+--     - Enterprise Edition: 0-90 days (permanent tables)
+--     - Transient/Temporary tables: 0-1 day only
+--     - Uses: query old data, clone to a point in time, UNDROP
+--
+--   FAIL-SAFE:
+--     - 7 days AFTER Time Travel ends (non-configurable)
+--     - Only Snowflake can recover (contact support)
+--     - Best-effort recovery, takes hours to days
+--     - Transient/Temporary tables: NO fail-safe
+
+-- Query data as of 5 minutes ago:
+SELECT * FROM my_table AT(OFFSET => -60*5);
+
+-- Query data at a specific timestamp:
+SELECT * FROM my_table AT(TIMESTAMP => '2024-01-01 10:00:00'::TIMESTAMP);
+
+-- Query data before a specific query ran:
+SELECT * FROM my_table BEFORE(STATEMENT => '<query_id>');
+
+-- Restore a dropped table:
+UNDROP TABLE my_table;
+
+-- ============================================================
+-- Q7: ZERO-COPY CLONING
+-- ============================================================
+-- Q: What is zero-copy cloning? Does it double storage cost?
+-- A:
+--   - Creates an instant copy of a table/schema/database
+--   - NO additional storage until data diverges (copy-on-write)
+--   - Both original and clone share same micro-partitions initially
+--   - Storage cost increases ONLY for modified/new micro-partitions
+--   - Use cases: dev/test environments, backups, experimentation
+
+CREATE TABLE prod_backup CLONE production_table;
+CREATE SCHEMA dev_schema CLONE prod_schema AT(TIMESTAMP => '2024-01-01'::TIMESTAMP);
+CREATE DATABASE staging CLONE production;
+
+-- ============================================================
+-- Q8: TABLE TYPES
+-- ============================================================
+-- Q: Differences between Permanent, Transient, and Temporary tables?
+-- A:
+--   PERMANENT (default):
+--     - Full Time Travel (up to 90 days Enterprise)
+--     - 7-day Fail-safe
+--     - Highest storage cost
+--
+--   TRANSIENT:
+--     - Time Travel: 0-1 day only
+--     - NO Fail-safe → lower storage cost
+--     - Persists until explicitly dropped
+--     - Use for: ETL staging, intermediate data
+--
+--   TEMPORARY:
+--     - Time Travel: 0-1 day
+--     - NO Fail-safe
+--     - Exists ONLY for the session duration → auto-dropped
+--     - Not visible to other sessions/users
+--     - Use for: session-specific scratch data
+
+CREATE TRANSIENT TABLE staging_data (id INT, val STRING);
+CREATE TEMPORARY TABLE session_temp (id INT, val STRING);
+
+-- ============================================================
+-- Q9: STREAMS (CDC)
+-- ============================================================
+-- Q: What are Streams in Snowflake? How do they work?
+-- A:
+--   - Track DML changes (INSERT, UPDATE, DELETE) on a table
+--   - Provide a change data capture (CDC) mechanism
+--   - Each row gets metadata columns:
+--       METADATA$ACTION    → INSERT or DELETE
+--       METADATA$ISUPDATE  → TRUE if UPDATE (shows as DELETE+INSERT pair)
+--       METADATA$ROW_ID    → unique row identifier
+--
+--   TYPES:
+--     Standard (default): tracks all DML (INSERT/UPDATE/DELETE)
+--     Append-only: tracks only INSERTs
+--     Insert-only: for external tables
+--
+--   IMPORTANT: consuming a stream (via DML in a transaction) advances
+--   the offset. The stream then shows only NEW changes.
+
+CREATE STREAM/ my_stream ON TABLE source_table;
+SELECT * FROM my_stream;
+
+-- Process changes:
+INSERT INTO target_table
+SELECT * FROM my_stream WHERE METADATA$ACTION = 'INSERT';
+
+-- ============================================================
+-- Q10: TASKS & SCHEDULING
+-- ============================================================
+-- Q: How do you schedule recurring SQL in Snowflake?
+-- A:
+--   - Tasks execute SQL on a schedule (CRON or interval)
+--   - Can form DAGs (directed acyclic graphs) with predecessor tasks
+--   - Serverless tasks: Snowflake manages compute (no warehouse needed)
+--   - Must be explicitly RESUMED after creation (created suspended)
+
+CREATE TASK daily_load
+  WAREHOUSE = compute_wh
+  SCHEDULE = 'USING CRON 0 6 * * * America/New_York'
+AS
+  INSERT INTO target SELECT * FROM source_stream WHERE METADATA$ACTION = 'INSERT';
+
+ALTER TASK daily_load RESUME;
+
+-- Task with predecessor (DAG):
+CREATE TASK child_task
+  WAREHOUSE = compute_wh
+  AFTER daily_load
+AS
+  CALL post_load_validation();
+
+-- ============================================================
+-- Q11: DYNAMIC TABLES
+-- ============================================================
+-- Q: What are Dynamic Tables? How do they differ from Streams+Tasks?
+-- A:
+--   - Declarative data pipeline: define the transformation as a SELECT
+--   - Snowflake automatically refreshes based on TARGET_LAG
+--   - Replaces complex Streams+Tasks pipelines with simple SQL
+--   - Can be chained (DT1 → DT2 → DT3) for multi-step pipelines
+--
+--   vs STREAMS+TASKS:
+--     Streams+Tasks: imperative, you control when/how to process changes
+--     Dynamic Tables: declarative, you define WHAT, Snowflake handles WHEN
+
+CREATE DYNAMIC TABLE daily_summary
+  TARGET_LAG = '1 hour'
+  WAREHOUSE = compute_wh
+AS
+  SELECT DATE_TRUNC('day', event_ts) AS event_date,
+      COUNT(*) AS event_count
+  FROM raw_events
+  GROUP BY 1;
+
+-- ============================================================
+-- Q12: ROLES & ACCESS CONTROL (RBAC)
+-- ============================================================
+-- Q: Explain Snowflake's access control model.
+-- A:
+--   TWO MODELS COMBINED:
+--     DAC (Discretionary): object owner controls access
+--     RBAC (Role-Based): privileges assigned to roles, roles to users
+--
+--   KEY SYSTEM ROLES (top to bottom):
+--     ORGADMIN        → manage organization-level operations
+--     ACCOUNTADMIN    → top-level account role (SYSADMIN + SECURITYADMIN)
+--     SECURITYADMIN   → manage grants, roles, users
+--     SYSADMIN        → manage warehouses, databases, schemas
+--     USERADMIN       → create users and roles
+--     PUBLIC          → default role, every user has it
+--
+--   BEST PRACTICES:
+--     - Never use ACCOUNTADMIN for daily work
+--     - Create custom roles and grant to SYSADMIN
+--     - Use role hierarchy (custom roles → SYSADMIN → ACCOUNTADMIN)
+--     - Principle of least privilege
+
+GRANT USAGE ON DATABASE analytics TO ROLE analyst_role;
+GRANT USAGE ON SCHEMA analytics.public TO ROLE analyst_role;
+GRANT SELECT ON ALL TABLES IN SCHEMA analytics.public TO ROLE analyst_role;
+GRANT ROLE analyst_role TO USER john;
+
+-- ============================================================
+-- Q13: DATA LOADING — COPY INTO vs SNOWPIPE
+-- ============================================================
+-- Q: Compare COPY INTO vs Snowpipe.
+-- A:
+--   COPY INTO (batch):
+--     - User-triggered bulk load
+--     - Requires active warehouse
+--     - Best for: scheduled batch loads, large file sets
+--     - You control when it runs
+--
+--   SNOWPIPE (continuous):
+--     - Serverless, auto-ingest on file arrival
+--     - Triggered by cloud event notifications (S3/Azure/GCS)
+--     - Near real-time (typically 1-2 min latency)
+--     - Pay per file (serverless credits)
+--     - Best for: streaming/continuous data landing
+
+-- Batch load:
+COPY INTO my_table
+FROM @my_stage/data/
+FILE_FORMAT = (TYPE='CSV' SKIP_HEADER=1)
+ON_ERROR = 'CONTINUE';
+
+-- Snowpipe:
+CREATE PIPE my_pipe AUTO_INGEST = TRUE AS
+COPY INTO my_table
+FROM @my_stage/data/
+FILE_FORMAT = (TYPE='CSV' SKIP_HEADER=1);
+
+-- ============================================================
+-- Q14: TYPES OF VIEWS
+-- ============================================================
+-- Q: Differences between regular view, materialized view, and secure view?
+-- A:
+--   REGULAR VIEW:
+--     - Stored SQL definition, no data stored
+--     - Re-executes query every time
+--
+--   MATERIALIZED VIEW:
+--     - Pre-computed and stored results
+--     - Auto-refreshed when base table changes (serverless credits)
+--     - Faster reads, but costs for storage + maintenance
+--     - Limitations: no joins, no UDFs, single table only
+--
+--   SECURE VIEW:
+--     - Hides view definition from non-owner users
+--     - Query optimizer bypasses some optimizations for security
+--     - Use for: data sharing, multi-tenant security
+--     - Can be combined: SECURE MATERIALIZED VIEW
+
+CREATE VIEW v_sales AS SELECT * FROM sales WHERE region = 'US';
+CREATE MATERIALIZED VIEW mv_daily AS SELECT date, SUM(amount) FROM sales GROUP BY date;
+CREATE SECURE VIEW sv_sales AS SELECT * FROM sales WHERE tenant_id = CURRENT_ROLE();
+
+-- ============================================================
+-- Q15: DATA SHARING
+-- ============================================================
+-- Q: How does Snowflake Data Sharing work?
+-- A:
+--   - Provider creates a SHARE object and adds databases/schemas/tables
+--   - Consumer creates a database FROM the share (read-only)
+--   - NO data copy — consumer reads provider's storage directly
+--   - Real-time: consumer always sees latest data
+--   - Consumer uses own warehouse (own compute credits)
+--   - Works across regions/clouds via REPLICATION
+
+-- Provider:
+CREATE SHARE my_share;
+GRANT USAGE ON DATABASE analytics TO SHARE my_share;
+GRANT USAGE ON SCHEMA analytics.public TO SHARE my_share;
+GRANT SELECT ON TABLE 
+analytics.public.sales TO SHARE my_share;
+ALTER SHARE my_share ADD ACCOUNTS = consumer_account;
+
+-- Consumer:
+CREATE DATABASE shared_analytics FROM SHARE provider_account.my_share;
+SELECT * FROM shared_analytics.public.sales;
+
+-- ============================================================
+-- Q16: QUERY OPTIMIZATION — WHAT TO CHECK WHEN QUERY IS SLOW
+-- ============================================================
+-- Q: A query is running slow. How do you troubleshoot?
+-- A:
+--   1. CHECK QUERY PROFILE in Snowsight:
+--      - Look for: spilling to disk, exploding joins, full table scans
+--
+--   2. COMMON ISSUES:
+--      - Spilling to local/remote disk → scale UP warehouse
+--      - High queue time → scale OUT (multi-cluster) or dedicated WH
+--      - Full table scan → add WHERE filters, check clustering
+--      - Cartesian join → fix JOIN conditions
+--      - Large result set → add LIMIT or aggregate
+--
+--   3. CHECK PRUNING:
+--      - Partitions scanned vs total partitions
+--      - Low pruning → consider clustering key
+--
+--   4. WAREHOUSE:
+--      - Right-size for workload
+--      - Separate warehouses for ETL vs BI vs ad-hoc
+
+-- Check long-running queries:
+SELECT query_id, query_text, warehouse_name,
+    execution_time/1000 AS exec_sec,
+    bytes_spilled_to_local_storage,
+    bytes_spilled_to_remote_storage,
+    partitions_scanned, partitions_total
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE execution_time > 60000
+ORDER BY execution_time DESC
+LIMIT 20;
+
+-- ============================================================
+-- Q17: STORED PROCEDURES vs UDFs
+-- ============================================================
+-- Q: When to use Stored Procedure vs UDF?
+-- A:
+--   STORED PROCEDURE:
+--     - Can perform DDL/DML (CREATE, INSERT, UPDATE, DELETE)
+--     - Called with CALL statement
+--     - Returns single value
+--     - For: admin tasks, ETL workflows, multi-step logic
+--
+--   UDF (User-Defined Function):
+--     - Used in SQL expressions (SELECT, WHERE, etc.)
+--     - Cannot do DDL/DML
+--     - Can return scalar or tabular (UDTF) results
+--     - For: reusable transformations, calculations
+
+-- UDF example:
+CREATE FUNCTION mask_email(email STRING)
+RETURNS STRING
+LANGUAGE SQL
+AS $$
+    CONCAT(LEFT(email, 2), '***@', SPLIT_PART(email, '@', 2))
+$$;
+
+SELECT mask_email('amit.sharma@gmail.com');
+
+-- UDTF example:
+CREATE FUNCTION generate_dates(start_date DATE, end_date DATE)
+RETURNS TABLE(dt DATE)
+LANGUAGE SQL
+AS $$
+    SELECT DATEADD('day', SEQ4(), start_date) AS dt
+    FROM TABLE(GENERATOR(ROWCOUNT => DATEDIFF('day', start_date, end_date)+1))
+$$;
+
+SELECT * FROM TABLE(generate_dates('2024-01-01','2024-01-10'));
+
+-- ============================================================
+-- Q18: RESOURCE MONITORS
+-- ============================================================
+-- Q: How do you control Snowflake costs?
+-- A:
+--   RESOURCE MONITORS:
+--     - Set credit limits per warehouse or account
+--     - Actions: NOTIFY, SUSPEND, SUSPEND_IMMEDIATELY at thresholds
+--
+--   OTHER STRATEGIES:
+--     - Auto-suspend warehouses (300s for BI, 60s for ETL)
+--     - Right-size warehouses (don't over-provision)
+--     - Use transient tables for staging (no fail-safe cost)
+--     - Monitor with ACCOUNT_USAGE views
+--     - Separate warehouses per team for chargeback
+
+CREATE RESOURCE MONITOR monthly_limit
+  WITH CREDIT_QUOTA = 1000
+  FREQUENCY = MONTHLY
+  START_TIMESTAMP = IMMEDIATELY
+  TRIGGERS
+    ON 75 PERCENT DO NOTIFY
+    ON 90 PERCENT DO NOTIFY
+    ON 100 PERCENT DO SUSPEND;
+
+ALTER WAREHOUSE compute_wh SET RESOURCE_MONITOR = monthly_limit;
+
+-- ============================================================
+-- Q19: SEMI-STRUCTURED DATA
+-- ============================================================
+-- Q: How does Snowflake handle JSON/semi-structured data?
+-- A:
+--   - VARIANT data type stores JSON, Avro, Parquet, XML natively
+--   - No need to flatten before loading
+--   - Query with dot notation or bracket notation
+--   - FLATTEN function to explode arrays/objects into rows
+--   - Snowflake auto-detects and optimizes columnar storage for VARIANT
+
+CREATE TABLE events (raw VARIANT);
+
+-- Query nested JSON:
+SELECT
+    raw:user_id::STRING AS user_id,
+    raw:event.type::STRING AS event_type,
+    raw:event.timestamp::TIMESTAMP AS event_ts
+FROM events;
+
+-- Flatten an array:
+SELECT
+    raw:user_id::STRING AS user_id,
+    f.value:product::STRING AS product,
+    f.value:qty::INT AS qty
+FROM events,
+LATERAL FLATTEN(input => raw:items) f;
+
+-- ============================================================
+-- Q20: SCENARIO — SCD TYPE 2 WITH STREAMS
+-- ============================================================
+-- Q: How would you implement SCD Type 2 in Snowflake?
+-- A:
+--   Use a Stream on the source table + a MERGE into the dimension table.
+--   When an update is detected (METADATA$ISUPDATE = TRUE):
+--     1. Close the current record (set end_date, is_current = FALSE)
+--     2. Insert a new record with updated values (start_date = today, is_current = TRUE)
+
+MERGE INTO dim_customer t
+USING (SELECT * FROM customer_stream) s
+ON t.customer_id = s.customer_id AND t.is_current = TRUE
+
+WHEN MATCHED AND s.METADATA$ACTION = 'DELETE' AND s.METADATA$ISUPDATE = TRUE THEN
+  UPDATE SET t.end_date = CURRENT_DATE(), t.is_current = FALSE
+
+WHEN NOT MATCHED AND s.METADATA$ACTION = 'INSERT' THEN
+  INSERT (customer_id, name, email, start_date, end_date, is_current)
+  VALUES (s.customer_id, s.name, s.email, CURRENT_DATE(), NULL, TRUE);

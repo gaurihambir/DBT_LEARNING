@@ -1,0 +1,246 @@
+Q1. What Are Micro‑Partitions in Snowflake?
+
+-Micro‑partitions are Snowflake’s automatic, internal data storage units.
+-Each micro‑partition stores ~50 MB to 500 MB of compressed data
+-Data is stored in columnar format
+-Created automatically when data is loaded
+-Users do not manage them
+
+🔹 What’s Inside a Micro‑Partition?
+Each micro‑partition contains metadata such as:
+-Min / Max values for each column
+-Number of distinct values
+-NULL count
+-Data size
+
+This metadata is the key to Snowflake’s performance.
+
+WHEN WE RUN QUERY LIKE :- 
+SELECT *FROM sales WHERE order_date = '2024-01-01';
+
+Snowflake:
+
+Looks at micro‑partition metadata
+Skips partitions where order_date is outside the min/max range
+Scans only relevant micro‑partitions
+
+✅ This is called micro‑partition pruning
+✅ No index required
+
+ What Happens When Data Is Out of Order?
+🔹 The Problem
+If data is inserted randomly (e.g., different dates mixed together):
+
+Micro‑partitions contain wide min/max ranges
+Snowflake cannot prune effectively
+More partitions are scanned → slower queries
+
+When data arrives randomly, values get scattered across many micro-partitions, causing wide overlapping ranges
+BEFORE (random insert order):
+  MP1: C1 = [1,3,5,6]  → range [1:6]
+  MP2: C1 = [4,1,3,6]  → range [1:6]
+  MP3: C1 = [2,5,2,4]  → range [2:5]
+
+  WHERE C1 = 2 → Must scan MP1, MP2, MP3 (all overlap!)
+AFTER reclustering on C1:
+  MP1: C1 = [1,1,2,2]  → range [1:2]
+  MP2: C1 = [3,3,4,4]  → range [3:4]
+  MP3: C1 = [5,5,6,6]  → range [5:6]
+
+  WHERE C1 = 2 → Only scan MP1! (no overlap)
+
+Key insight: Overlapping ranges = bad pruning. Non-overlapping = great pruning.
+
+“Snowflake uses automatic micro‑partition pruning based on metadata. Clustering is optional and improves pruning when data is large or out of order, unlike traditional partitioning which is manual and rigid.”
+
+
+Q2.When would you define a clustering key? What are best practices?
+
+You define a clustering key only when automatic micro‑partitioning is not good enough.
+
+USE WHEN:
+- Table is multi-TB with millions of micro-partitions
+- Queries are running slower over time due to DML
+- High clustering depth (check with SYSTEM$CLUSTERING_INFORMATION)
+EXAMPLE:- SELECT SYSTEM$CLUSTERING_INFORMATION('SALES', '(order_date)');
+
+OUTPUT:-
+{
+  "cluster_by_keys" : "LINEAR(order_date)",
+  "total_partition_count" : 1,
+  "total_constant_partition_count" : 0,
+  "average_overlaps" : 0.0,
+  "average_depth" : 1.0,
+  "partition_depth_histogram" : {
+    "00000" : 0,
+    "00001" : 1,
+    "00002" : 0,
+    "00003" : 0,
+    "00004" : 0,
+    "00005" : 0,
+    "00006" : 0,
+    "00007" : 0,
+    "00008" : 0,
+    "00009" : 0,
+    "00010" : 0,
+    "00011" : 0,
+    "00012" : 0,
+    "00013" : 0,
+    "00014" : 0,
+    "00015" : 0,
+    "00016" : 0
+  },
+  "clustering_errors" : [ ]
+}
+
+-BEST PRACTICES:
+- Order from LOW to HIGH cardinality
+- Use expressions to reduce cardinality (e.g. TO_DATE(timestamp_col))
+- Max 3-4 columns per key
+- Best for tables queried frequently but updated infrequently
+
+COST: Reclustering consumes credits + extra storage (old micro-partitions
+-retained for Time Travel + Fail-safe)
+
+ALTER TABLE my_table CLUSTER BY (region, TO_DATE(event_ts));
+
+
+Scaling UP (Vertical) — Bigger Warehouse
+Change the warehouse size (XS → S → M → L → XL → ... 6XL).
+
+ALTER WAREHOUSE my_wh SET WAREHOUSE_SIZE = 'XLARGE';
+
+Aspect	Detail
+What changes	More compute power (CPU, memory) per node
+When to use	Single query is slow or complex (big joins, sorts, heavy transforms)
+Effect	Faster individual queries
+Cost	Credits double with each size up (L = 2× M)
+
+Use when: "My query takes 10 minutes and I need it faster."
+
+Scaling OUT (Horizontal) — Multi-Cluster Warehouse
+Add more clusters (copies) of the same warehouse using Multi-Cluster.
+ALTER WAREHOUSE my_wh SET
+  MIN_CLUSTER_COUNT = 1
+  MAX_CLUSTER_COUNT = 5
+  SCALING_POLICY = 'STANDARD';  -- or 'ECONOMY';
+
+  Aspect	Detail
+What changes	More identical warehouse clusters run in parallel
+When to use	Many concurrent users/queries causing queuing
+Effect	More queries run simultaneously, less queuing
+Cost	Each cluster costs the same as the original warehouse
+
+
+Use when: "100 users are running queries and they're stuck in queue."
+
+	Scale UP	Scale OUT
+Problem it solves	Slow query	Too many concurrent queries
+What changes	Warehouse size (XS→XL)	Number of clusters (1→10)
+Direction	Vertical	Horizontal
+Helps single query?	Yes	No
+Helps concurrency?	No	Yes
+Auto-scaling?	No (manual)	Yes (multi-cluster auto-scales)
+Edition required	Standard	Enterprise+ (for multi-cluster)
+
+Policy	Behavior
+STANDARD	Add cluster as soon as a query is queued. Shut down after 2-3 mins idle. Favors performance.
+ECONOMY	Add cluster only after queue lasts 6+ mins. Favors cost savings.
+
+
+ECONOMY Policy — Step by Step
+How it decides to ADD a cluster:
+A query enters the queue (waiting because all clusters are busy)
+Snowflake starts a timer
+If the queue persists for 6 consecutive minutes → a new cluster is added
+If the queue clears before 6 minutes → NO new cluster is added
+
+How it decides to REMOVE a cluster:
+A cluster is shut down only after it has been idle for 5-6 consecutive minutes
+It waits longer than STANDARD to ensure the cluster isn't needed again soon
+
+Timeline Example:
+text
+0:00  - 50 queries hit warehouse, all clusters busy, queries start queuing
+0:01  - Queue still exists... waiting
+0:03  - Queue still exists... waiting
+0:06  - 6 minutes passed! → NEW CLUSTER SPINS UP (takes ~30-60 sec)
+0:07  - New cluster starts processing queued queries
+...
+0:20  - Load drops, new cluster becomes idle
+0:26  - Idle for 6 mins → cluster shuts down
+
+
+Compare with STANDARD:
+Standard:-Add cluster when	-Immediately when query is queued
+Remove cluster when	-After 2-3 min idle
+Favors	Performance -(fast response)
+
+economy:-
+Standard:-Add cluster when	-After 6 min of continuous queuing
+Remove cluster when	-After 5-6 min idle
+Favors	Performance -(Cost savings (fewer clusters))
+
+
+When to use ECONOMY:
+Non-urgent/batch workloads where waiting 6 min is acceptable
+Cost-sensitive environments
+Overnight ETL jobs or reports with no real-time SLA
+
+When NOT to use ECONOMY:
+Real-time dashboards
+Interactive user queries (users won't tolerate 6 min waits)
+Time-critical pipelines
+Bottom line: ECONOMY saves money by tolerating short queues. STANDARD prioritizes speed by scaling out immediately.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+FeatureMicro‑Partitions (Snowflake)Traditional PartitionsCreationAutomaticManualSizeSmall (50–500 MB)Large (GB/TB)ManagementFully managedUser‑managedSchema dependencyNoneRequiredRepartitioningAutomaticManual & expensiveIndex needed❌ No✅ Often required

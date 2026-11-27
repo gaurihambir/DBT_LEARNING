@@ -1,0 +1,408 @@
+-- ============================================================
+-- SNOWFLAKE PRACTICAL / LOGICAL / TRICKY INTERVIEW QUESTIONS
+-- 5 YEARS EXPERIENCE — SCENARIO-BASED
+-- ============================================================
+
+-- ============================================================
+-- Q1: WAREHOUSE BILLING TRAP
+-- ============================================================
+-- Q: A warehouse auto-suspends after 5 min. A query runs for 3 seconds
+--    every 4 minutes. How many credits in 1 hour?
+--
+-- A: The warehouse NEVER suspends because queries arrive every 4 min
+--    but auto-suspend is 5 min — the timer resets each time!
+--    → Billed for the FULL 60 minutes continuously.
+--    For an XS warehouse: 1 credit/hour = 1 credit total.
+--
+-- FIX: Either reduce auto-suspend to 2 min, or batch queries.
+
+-- ============================================================
+-- Q2: COPY INTO DUPLICATE LOADING
+-- ============================================================
+-- Q: You run COPY INTO twice on the same file. What happens?
+--
+-- A: Second COPY is SKIPPED. Snowflake tracks loaded files in
+--    metadata for 64 days. Same file = silently skipped.
+--
+--    EXCEPTIONS where it will reload:
+--    1. FORCE = TRUE option
+--    2. File was modified (different checksum/size)
+--    3. Table was recreated (CREATE OR REPLACE TABLE)
+--    4. Load metadata expired (64 days)
+
+COPY INTO my_table FROM @my_stage/data.csv FORCE = TRUE;
+
+-- ============================================================
+-- Q3: COUNT(*) vs COUNT(col) vs COUNT(DISTINCT col)
+-- ============================================================
+-- Q: Table has 100 rows. Column has 10 NULLs and 20 duplicate values.
+--    What does each return?
+
+CREATE OR REPLACE TEMPORARY TABLE count_test(id INT, val INT);
+INSERT INTO count_test
+SELECT SEQ4(), IFF(SEQ4() < 10, NULL, MOD(SEQ4(), 70))
+FROM TABLE(GENERATOR(ROWCOUNT => 100));
+
+SELECT
+    COUNT(*)            AS total_rows,
+    COUNT(val)          AS non_null_count,
+    COUNT(DISTINCT val) AS distinct_count
+FROM count_test;
+
+-- total_rows     = 100   (counts ALL rows including NULLs)
+-- non_null_count = 90    (skips NULLs)
+-- distinct_count = 70    (skips NULLs + removes duplicates)
+
+-- ============================================================
+-- Q4: DELETE vs TRUNCATE vs DROP — WHAT CAN YOU RECOVER?
+-- ============================================================
+-- Q: You accidentally remove all data. Which operations can be undone?
+--
+-- A:
+--   DELETE FROM table  → Time Travel YES, UNDROP N/A (table still exists)
+--                        SELECT * FROM table AT(OFFSET => -60);
+--
+--   TRUNCATE TABLE     → Time Travel YES (same as DELETE)
+--                        SELECT * FROM table BEFORE(STATEMENT => 'query_id');
+--
+--   DROP TABLE         → UNDROP TABLE works within retention period
+--                        Table data accessible via Time Travel before drop
+--
+--   CREATE OR REPLACE  → Internally does DROP + CREATE
+--                        Old table goes to Time Travel
+--                        CANNOT use UNDROP (new table has same name)
+--                        Workaround: rename new table, then UNDROP old one
+
+-- ============================================================
+-- Q5: NULL SORTING TRAP
+-- ============================================================
+-- Q: What is the default sort order for NULLs in Snowflake?
+--
+-- A: NULLs are sorted LAST in ASC order and FIRST in DESC order.
+--    This is OPPOSITE to some databases (Oracle: NULLs are HIGHEST).
+
+SELECT * FROM (SELECT 1 AS v UNION ALL SELECT NULL UNION ALL SELECT 2)
+ORDER BY v ASC;
+-- Result: 1, 2, NULL
+
+SELECT * FROM (SELECT 1 AS v UNION ALL SELECT NULL UNION ALL SELECT 2)
+ORDER BY v DESC;
+-- Result: NULL, 2, 1
+
+-- Override with NULLS FIRST / NULLS LAST:
+SELECT * FROM (SELECT 1 AS v UNION ALL SELECT NULL UNION ALL SELECT 2)
+ORDER BY v ASC NULLS FIRST;
+-- Result: NULL, 1, 2
+
+-- ============================================================
+-- Q6: WAREHOUSE RESIZE MID-QUERY
+-- ============================================================
+-- Q: A query is running on a SMALL warehouse. You resize to XLARGE.
+--    Does the running query benefit?
+--
+-- A: NO. Resizing a running warehouse does NOT impact queries already
+--    being processed. The additional compute resources are only used
+--    for QUEUED and NEW queries.
+--    (Source: Snowflake docs — "Resizing a running warehouse does not
+--     impact queries that are already being processed")
+
+-- ============================================================
+-- Q7: CLONE + UPDATE INDEPENDENCE
+-- ============================================================
+-- Q: You clone table A to table B. You update a row in B.
+--    Is table A affected? What about storage?
+--
+-- A: Table A is NOT affected — they are independent after cloning.
+--    STORAGE: Only the modified micro-partitions in B consume
+--    additional storage. Unchanged partitions are still shared.
+--    This is "copy-on-write" at the micro-partition level.
+
+CREATE TABLE prod_data(id INT, val STRING);
+INSERT INTO prod_data VALUES (1,'original');
+
+CREATE TABLE dev_data CLONE prod_data;
+UPDATE dev_data SET val = 'modified' WHERE id = 1;
+
+SELECT * FROM prod_data;
+-- Returns: 1, 'original' (unchanged)
+
+-- ============================================================
+-- Q8: STREAM OFFSET TRAP
+-- ============================================================
+-- Q: You create a stream on a table. You SELECT from the stream
+--    to view changes. Are the changes still in the stream?
+--
+-- A: YES! A plain SELECT does NOT consume the stream.
+--    The stream offset advances ONLY when a DML statement
+--    (INSERT, UPDATE, DELETE, MERGE) reads from the stream
+--    within a transaction.
+--
+--    SELECT * FROM my_stream;          -- does NOT advance offset
+--    INSERT INTO target SELECT * FROM my_stream;  -- ADVANCES offset
+--    After the INSERT, the stream is empty (changes consumed).
+
+-- ============================================================
+-- Q9: TRANSIENT TABLE + TIME TRAVEL
+-- ============================================================
+-- Q: Can you set 90-day Time Travel on a transient table?
+--
+-- A: NO. Transient tables support max 1 day retention.
+--    Also NO Fail-safe (0 days).
+--    Same for Temporary tables.
+--
+--    If you need 90-day Time Travel → use PERMANENT table
+--    (requires Enterprise Edition)
+
+-- ============================================================
+-- Q10: GROUP BY + SELECT NON-AGGREGATED COLUMN
+-- ============================================================
+-- Q: This query works in MySQL but fails in Snowflake. Why?
+--    SELECT dept, emp_name, MAX(salary) FROM emp GROUP BY dept;
+--
+-- A: emp_name is NOT in GROUP BY and NOT aggregated.
+--    Snowflake follows ANSI SQL strictly — every non-aggregated
+--    column must be in GROUP BY.
+--
+-- FIX: Use a window function instead:
+SELECT dept, emp_name, salary
+FROM emp
+QUALIFY ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) = 1;
+
+-- ============================================================
+-- Q11: LATERAL FLATTEN + MISSING ROWS
+-- ============================================================
+-- Q: You FLATTEN a JSON array column. Some rows have empty arrays.
+--    Those rows disappear. How do you keep them?
+--
+-- A: Use OUTER => TRUE in FLATTEN:
+
+SELECT t.id, f.value::STRING AS item
+FROM my_table t,
+LATERAL FLATTEN(input => t.items, OUTER => TRUE) f;
+
+-- Without OUTER => TRUE: rows with empty/null arrays are dropped
+-- With OUTER => TRUE: rows kept with NULL values for flattened columns
+
+-- ============================================================
+-- Q12: AUTO_INCREMENT GAP
+-- ============================================================
+-- Q: You create a table with AUTOINCREMENT. After inserting 5 rows,
+--    you delete row 3, then insert a new row. What ID does it get?
+--
+-- A: ID = 6 (not 3). AUTOINCREMENT never recycles deleted values.
+--    Gaps are normal and expected. The sequence always moves forward.
+
+-- ============================================================
+-- Q13: WHERE vs QUALIFY vs HAVING
+-- ============================================================
+-- Q: When do you use each?
+--
+-- A:
+--   WHERE   → filters rows BEFORE aggregation/window functions
+--   HAVING  → filters AFTER GROUP BY (on aggregate results)
+--   QUALIFY → filters AFTER window functions (Snowflake-specific!)
+--
+-- Execution order:
+--   FROM → WHERE → GROUP BY → HAVING → WINDOW → QUALIFY → ORDER BY
+
+SELECT department, emp_name, salary,
+    RANK() OVER (PARTITION BY department ORDER BY salary DESC) AS rnk
+FROM emp
+WHERE salary > 50000
+QUALIFY rnk <= 3;
+
+-- ============================================================
+-- Q14: MERGE DUPLICATE MATCH TRAP
+-- ============================================================
+-- Q: MERGE fails with "duplicate row detected during DML".
+--    Why? How do you fix it?
+--
+-- A: The SOURCE has duplicate keys matching the SAME target row.
+--    MERGE cannot update the same target row twice in one statement.
+--
+-- FIX: Deduplicate source before merging:
+MERGE INTO target t
+USING (
+    SELECT * FROM source
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY updated_at DESC) = 1
+) s ON t.id = s.id
+WHEN MATCHED THEN UPDATE SET t.val = s.val
+WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val);
+
+-- ============================================================
+-- Q15: TASK + STREAM — EMPTY STREAM BEHAVIOR
+-- ============================================================
+-- Q: A task runs every 5 min and reads from a stream.
+--    What happens when there are no changes (stream is empty)?
+--
+-- A: The task's WHEN condition should check SYSTEM$STREAM_HAS_DATA.
+--    Without it, the task runs but processes zero rows (wastes credits).
+
+CREATE TASK my_task
+  WAREHOUSE = compute_wh
+  SCHEDULE = '5 MINUTE'
+  WHEN SYSTEM$STREAM_HAS_DATA('my_stream')
+AS
+  INSERT INTO target SELECT * FROM my_stream;
+
+-- With WHEN clause: task is SKIPPED if stream is empty (no credits)
+-- Without WHEN: task RUNS regardless (wastes warehouse credits)
+
+-- ============================================================
+-- Q16: SWAP vs RENAME
+-- ============================================================
+-- Q: Difference between ALTER TABLE SWAP WITH and RENAME?
+--
+-- A:
+--   RENAME: changes the name of one table
+--   SWAP:   atomically exchanges names (and data) of TWO tables
+--
+--   Use case: Blue/Green deployment for zero-downtime table refresh
+
+-- Load new data into staging table, then swap:
+ALTER TABLE production_table SWAP WITH staging_table;
+-- Now production_table has new data, staging_table has old data
+-- All grants, views, etc. pointing to production_table now see new data
+
+-- ============================================================
+-- Q17: RESULT_SCAN TRICK
+-- ============================================================
+-- Q: How do you query the output of SHOW or DESCRIBE commands?
+--
+-- A: Use RESULT_SCAN(LAST_QUERY_ID()) or the ->> pipe operator:
+
+SHOW TABLES IN SCHEMA my_db.my_schema;
+SELECT "name", "rows", "bytes"
+FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+WHERE "rows" > 1000000;
+
+-- Or using pipe operator (simpler):
+SHOW TABLES IN SCHEMA my_db.my_schema
+  ->> SELECT "name", "rows" FROM $1 WHERE "rows" > 1000000;
+
+-- ============================================================
+-- Q18: QUERY_ID FOR DEBUGGING
+-- ============================================================
+-- Q: A user says "my query was slow yesterday". How do you investigate?
+
+SELECT query_id, query_text, user_name,
+    warehouse_name, warehouse_size,
+    execution_time / 1000 AS exec_seconds,
+    bytes_scanned / 1e9 AS gb_scanned,
+    bytes_spilled_to_local_storage / 1e9 AS gb_spilled_local,
+    bytes_spilled_to_remote_storage / 1e9 AS gb_spilled_remote,
+    partitions_scanned, partitions_total,
+    ROUND(partitions_scanned / NULLIF(partitions_total, 0) * 100, 2) AS pct_scanned,
+    query_type, execution_status
+FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY
+WHERE start_time >= DATEADD('day', -1, CURRENT_TIMESTAMP())
+  AND execution_time > 30000
+ORDER BY execution_time DESC
+LIMIT 20;
+
+-- RED FLAGS to look for:
+-- 1. bytes_spilled > 0 → warehouse too small, scale UP
+-- 2. pct_scanned near 100% → no pruning, add clustering key
+-- 3. partitions_scanned >> needed → bad WHERE clause
+-- 4. execution_status = 'BLOCKED' → warehouse contention
+
+-- ============================================================
+-- Q19: INFORMATION_SCHEMA vs ACCOUNT_USAGE
+-- ============================================================
+-- Q: Both give metadata. What's the difference?
+--
+-- A:
+--   INFORMATION_SCHEMA (per database):
+--     - Real-time, no latency
+--     - Only current objects (no dropped objects)
+--     - 7-day history for some views
+--     - Access based on current role's privileges
+--     - Lives in each database
+--
+--   ACCOUNT_USAGE (SNOWFLAKE database):
+--     - 45 min to 3 hour latency
+--     - Includes DROPPED objects
+--     - Up to 365 days of history
+--     - Requires ACCOUNTADMIN or imported privileges
+--     - Single source for entire account
+
+-- ============================================================
+-- Q20: PRACTICAL — FIND TABLES WITHOUT CLUSTERING
+-- ============================================================
+SHOW TABLES IN DATABASE my_db;
+SELECT "name", "database_name", "schema_name",
+    "rows", "bytes", "cluster_by",
+    "automatic_clustering"
+FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()))
+WHERE "cluster_by" = ''
+  AND "bytes" > 1e10
+ORDER BY "bytes" DESC;
+-- Finds large tables (>10GB) with no clustering key — candidates for optimization
+
+-- ============================================================
+-- Q21: PRACTICAL — IDENTIFY UNUSED WAREHOUSES (COST SAVING)
+-- ============================================================
+SELECT warehouse_name,
+    COUNT(*) AS query_count,
+    SUM(credits_used_compute) AS total_credits,
+    MAX(end_time) AS last_used
+FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY
+WHERE start_time >= DATEADD('month', -1, CURRENT_TIMESTAMP())
+GROUP BY 1
+ORDER BY total_credits DESC;
+
+-- ============================================================
+-- Q22: TRICKY — CTE EXECUTED MULTIPLE TIMES?
+-- ============================================================
+-- Q: If a CTE is referenced 3 times in a query, is it
+--    computed 3 times?
+--
+-- A: Snowflake's optimizer may MATERIALIZE the CTE (compute once)
+--    or re-evaluate it per reference. This is optimizer-dependent.
+--    For guaranteed single execution, materialize into a temp table.
+--
+-- Tip: Check Query Profile — if the CTE node appears multiple
+-- times, it's being re-evaluated.
+
+-- ============================================================
+-- Q23: TRICKY — WHAT HAPPENS TO GRANTS AFTER CLONE?
+-- ============================================================
+-- Q: You clone a database. Do grants carry over?
+--
+-- A: Depends on WHAT you clone:
+--   DATABASE CLONE:  grants on the database itself NOT copied
+--                    grants on CHILD objects (schemas, tables) ARE copied
+--   SCHEMA CLONE:    same behavior — child object grants copied
+--   TABLE CLONE:     grants NOT copied
+--
+-- You must re-grant database/schema-level access after cloning.
+
+-- ============================================================
+-- Q24: PRACTICAL — DATA SHARING READ-ONLY TRAP
+-- ============================================================
+-- Q: Can a consumer INSERT into a shared table?
+--
+-- A: NO. Shared databases are READ-ONLY. Consumer cannot:
+--    - INSERT, UPDATE, DELETE
+--    - CREATE objects in the shared database
+--    - Clone shared objects (directly)
+--
+-- WORKAROUND: Consumer creates a local copy:
+CREATE TABLE local_db.my_schema.my_copy AS
+SELECT * FROM shared_db.public.shared_table;
+
+-- ============================================================
+-- Q25: TRICKY — CURRENT_DATE() IN A VIEW
+-- ============================================================
+-- Q: A view has WHERE event_date = CURRENT_DATE().
+--    Does it always return today's data?
+--
+-- A: YES. Views are NOT materialized — the query (including
+--    CURRENT_DATE()) is evaluated fresh every time the view is queried.
+--    CURRENT_DATE() resolves at QUERY EXECUTION time, not view
+--    creation time.
+--
+-- BUT: If you use a Materialized View, the data is pre-computed
+-- and refreshed on changes to the BASE table, not on time functions.
+-- So CURRENT_DATE() in a Materialized View is evaluated at
+-- REFRESH time, NOT query time. This is a common trap!

@@ -1,0 +1,83 @@
+Snowpipe Failure
+       │
+       ▼
+Are files in stage?
+       │
+ ┌─────┴─────┐
+ No         Yes
+ │            │
+Fix source   Check Pipe Status
+              │
+              ▼
+      Check Notifications
+              │
+              ▼
+       Check Permissions
+              │
+              ▼
+      Check File Format
+              │
+              ▼
+      Check Copy History
+              │
+              ▼
+        Resolve Errors
+
+Step 1: Check Snowpipe Status
+SHOW PIPES;
+check state is running or paused.
+
+if paused then set:-
+ALTER PIPE my_pipe SET PIPE_EXECUTION_PAUSED = FALSE;
+
+Step 2: Check Load History
+Look for:
+Load failures
+Rejected records
+File status
+
+Step 3: Check Pipe Errors
+SELECT SYSTEM$PIPE_STATUS('MY_PIPE');
+output:-{
+  "executionState": "RUNNING",
+  "pendingFileCount": 150,
+  "lastReceivedMessageTimestamp": "..."
+}
+Things to check:
+
+pendingFileCount growing?
+executionState stopped?
+lastForwardedMessageTimestamp old?
+
+Step 4: Verify File Arrival
+LIST @my_stage;
+Did files actually arrive?
+
+Many times Snowpipe is healthy but files never reached the stage.
+
+Step 5: Validate File Format
+CSV delimiter mismatch
+Unexpected quotes
+Column count mismatch
+Wrong compression
+
+Step 6: Check Notification Integration
+Verify:
+
+S3 event created?
+SQS received message?
+Storage integration valid?
+
+Most architect-level failures occur here.
+
+Step 7: Check Permissions:-
+Storage Integration missing privilege
+Role cannot access stage
+Bucket policy changed
+
+Step 8: Check File Already Loaded
+
+
+
+
+

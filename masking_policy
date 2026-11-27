@@ -1,0 +1,118 @@
+What Is a Masking Policy?
+A masking policy is a Column-level Security feature that dynamically hides or transforms sensitive data at query time based on the user's role. The actual data in the table is never changed — masking happens on-the-fly.
+
+User runs: SELECT email FROM customers;
+                │
+                ▼
+Snowflake checks: What role is the user using?
+                │
+                ▼
+Masking policy on 'email' column evaluates:
+    CASE
+      WHEN CURRENT_ROLE() = 'ANALYST' → show real value
+      ELSE → show '****MASKED****'
+    END
+                │
+                ▼
+CREATE OR REPLACE TABLE employees (
+    emp_id INT,
+    name VARCHAR,
+    email VARCHAR,
+    phone VARCHAR,
+    salary NUMBER,
+    ssn VARCHAR
+);
+
+INSERT INTO employees VALUES
+(1, 'Rahul', 'rahul@company.com', '9876543210', 95000, '123-45-6789'),
+(2, 'Priya', 'priya@company.com', '8765432109', 85000, '234-56-7890'),
+(3, 'Amit',  'amit@company.com',  '7654321098', 120000, '345-67-8901');
+
+
+-- FULL MASK: Show real value to HR, mask for everyone else
+CREATE OR REPLACE MASKING POLICY mask_email
+AS (val STRING) RETURNS STRING ->
+    CASE
+        WHEN CURRENT_ROLE() IN ('HR_ROLE', 'ACCOUNTADMIN') THEN val
+        ELSE '****@masked.com'
+    END;
+
+-- PARTIAL MASK: Show last 4 digits of phone to SUPPORT, full to HR
+CREATE OR REPLACE MASKING POLICY mask_phone
+AS (val STRING) RETURNS STRING ->
+    CASE
+        WHEN CURRENT_ROLE() IN ('HR_ROLE') THEN val
+        WHEN CURRENT_ROLE() IN ('SUPPORT_ROLE') THEN CONCAT('XXXXXX', RIGHT(val, 4))
+        ELSE '**MASKED**'
+    END;
+
+-- NULL MASK: Return NULL for unauthorized users
+CREATE OR REPLACE MASKING POLICY mask_salary
+AS (val NUMBER) RETURNS NUMBER ->
+    CASE
+        WHEN CURRENT_ROLE() IN ('HR_ROLE', 'FINANCE_ROLE') THEN val
+        ELSE NULL
+    END;
+
+-- SSN: Show only last 4 digits
+CREATE OR REPLACE MASKING POLICY mask_ssn
+AS (val STRING) RETURNS STRING ->
+    CASE
+        WHEN CURRENT_ROLE() IN ('HR_ROLE') THEN val
+        ELSE CONCAT('XXX-XX-', RIGHT(val, 4))
+    END;
+
+ALTER TABLE employees MODIFY COLUMN email SET MASKING POLICY mask_email;
+ALTER TABLE employees MODIFY COLUMN phone SET MASKING POLICY mask_phone;
+ALTER TABLE employees MODIFY COLUMN salary SET MASKING POLICY mask_salary;
+ALTER TABLE employees MODIFY COLUMN ssn SET MASKING POLICY mask_ssn;
+    
+
+   SHOW MASKING POLICIES;
+DESCRIBE MASKING POLICY mask_email;
+SELECT GET_DDL('POLICY', 'mask_email');
+
+-- Unset policy from column
+ALTER TABLE employees MODIFY COLUMN email UNSET MASKING POLICY;
+
+-- Replace policy (single statement)
+ALTER TABLE employees MODIFY COLUMN email SET MASKING POLICY new_policy FORCE;
+
+-- Drop policy (must unset from all columns first)
+DROP MASKING POLICY mask_email;
+
+-- Find all columns with masking policies
+SELECT * FROM TABLE(INFORMATION_SCHEMA.POLICY_REFERENCES(
+    POLICY_NAME => 'mask_email'
+)); 
+
+
+
+Key Rules
+Rule	Detail:-
+Input & output data types must match	STRING → STRING, NUMBER → NUMBER
+One column → one masking policy only	Cannot stack multiple policies on same column
+Policy applied everywhere column is used	SELECT, WHERE, JOIN, ORDER BY, GROUP BY
+Original data is never changed	Masking is at query time only
+Only ACCOUNTADMIN can grant APPLY MASKING POLICY	Or delegated to custom role
+Must unset before DROP	Cannot drop policy if still applied to columns
+CTAS respects masking	CREATE TABLE AS SELECT copies masked data for unauthorized roles
+Works with Data Sharing	Secure views + masking for shared data
+
+
+Interview Q&A
+Q: What is a masking policy? A: A schema-level object that dynamically masks column data at query time based on the executing role, without modifying the underlying data.
+
+Q: Does masking change the actual data? A: No. Data in the table is untouched. Masking is applied at query runtime only.
+
+Q: Can one column have multiple masking policies? A: No. One column → one policy. Use FORCE to replace.
+
+Q: What's the difference between masking policy and secure view? A: Secure views hide the SQL definition. Masking policies hide column data based on role. Masking policies are reusable across thousands of columns; secure views require one view per table.
+
+Q: Can ACCOUNTADMIN see masked data? A: Yes, unless the masking policy explicitly excludes ACCOUNTADMIN in the CASE condition.
+
+Q: What editions support masking? A: Enterprise Edition or higher.
+
+Q: What happens in a JOIN on a masked column? A: Both sides of the JOIN get masked. This means the JOIN condition uses masked values, which likely returns no matches — this is by design to prevent data leakage.
+
+Q: Can you mask VARIANT/JSON data? A: Yes. Use OBJECT_INSERT to mask specific keys inside JSON.

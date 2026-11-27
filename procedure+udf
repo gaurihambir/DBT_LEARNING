@@ -1,0 +1,93 @@
+CREATE OR REPLACE PROCEDURE "INITIAL_LOAD_CHARGE_CHARGEMETROAPP12_DEC"()
+RETURNS FLOAT
+LANGUAGE JAVASCRIPT
+EXECUTE AS CALLER
+AS $$
+try {
+    sql_command = `merge into CHARGE as T1 using (
+    with CHARGE as
+    (
+        select try_to_number(T1.value:BAN::string) AS BAN,
+               try_to_number(T1.value:CHG_ENT_SEQ_NO::string) AS CHG_ENT_SEQ_NO,
+               try_to_number(T1.value:ACTV_SEQ_NO::string) AS ACTV_SEQ_NO,
+      "DS_DB".ds_sch.sfEncrypt(T1.value:BILL_COMMENT::string,'transcript') AS BILL_COMMENT,
+               T1.value:EQUIPMENT_SKU::string AS EQUIPMENT_SKU,
+               sysdate() AS row_update_time__,
+               try_to_timestamp(T1.value:queryTime::string) AS source_query_time__,
+               false AS dummy_indicator__,
+               try_to_timestamp(T1.value:targetUpdateTime::string) AS target_update_time__,
+               try_to_timestamp(T1.value:transactionTime::string) AS source_update_time__,
+               T1.value:correlationId::string AS correlation_id__,
+               T1.value:loadMode::string AS load_mode__      
+        from   CHARGE_CHARGEMETROAPP12_INITIAL_RELOAD_STREAM,
+               lateral flatten(input => RECORD_CONTENT:repeatedMessages.CHARGE) T1
+    ),
+    transformed_CHARGE as
+    (
+        SELECT row_update_time__,
+        source_query_time__,
+        dummy_indicator__,
+        target_update_time__,
+        source_update_time__,
+        correlation_id__,
+        load_mode__,
+        'METRO'||'_'||C.BAN||'_'||C.CHG_ENT_SEQ_NO||'_'||C.ACTV_SEQ_NO as CHARGEKEY,
+         C.EQUIPMENT_SKU AS EQUIPMENTSKU,
+      C.BILL_COMMENT AS billComment
+        FROM CHARGE C
+    )
+    select CHARGEKEY,
+           EQUIPMENTSKU,
+      billComment,
+           row_update_time__,
+           source_query_time__,
+           dummy_indicator__,
+           target_update_time__,
+           source_update_time__,
+           correlation_id__,
+           load_mode__
+    from   transformed_CHARGE qualify
+    row_number() over (
+      partition by 
+        CHARGEKEY
+      order by
+        CHARGEKEY asc
+    ) = 1 
+) as T2
+    on T1.CHARGEKEY = T2.CHARGEKEY
+    when matched then
+        update set
+           T1.EQUIPMENTSKU = T2.EQUIPMENTSKU,
+       T1.billComment = T2.billComment,
+           T1.row_update_time__ = T2.row_update_time__,
+           T1.source_query_time__ = T2.source_query_time__,
+           T1.dummy_indicator__ = T2.dummy_indicator__,
+           T1.target_update_time__ = T2.target_update_time__,
+           T1.source_update_time__ = T2.source_update_time__,
+           T1.correlation_id__ = T2.correlation_id__,
+           T1.load_mode__ = T2.load_mode__`
+    snowflake.execute ({sqlText: "begin transaction"});
+    snowflake.execute ({sqlText: sql_command});
+    snowflake.execute ({sqlText: "commit"});
+
+    ingestion_log_sql = `insert into INGESTION_LOG(QUERY_ID,PROCEDURE_SOURCE,QUERY_TEXT,START_TIME,END_TIME,
+      TOTAL_ELAPSED_TIME,EXECUTION_TIME,ROWS_PRODUCED,RN,INSERTED_DATE) select QUERY_ID, 
+      'INITIAL_LOAD_CHARGE_CHARGEMETROAPP12_DEC()' as Procedure_source,QUERY_TEXT,
+      START_TIME,END_TIME,TOTAL_ELAPSED_TIME,EXECUTION_TIME,ROWS_PRODUCED,row_number() over 
+      (order by START_TIME desc) as RN,CURRENT_TIMESTAMP() as 
+      inserted_date from table(information_schema.QUERY_HISTORY_BY_SESSION()) where QUERY_TYPE in
+      ('CREATE_TABLE_AS_SELECT', 'INSERT') order by START_TIME desc limit 1;`
+    var ingestion_log_statement = snowflake.createStatement({sqlText: ingestion_log_sql});
+    ingestion_log_statement.execute();
+} catch (err) {
+    snowflake.execute ({sqlText: "begin transaction"});
+    snowflake.execute ({sqlText: `insert into DATASTORE_ERROR(QUERY_ID,PROCEDURE_SOURCE,QUERY_TEXT,START_TIME,END_TIME,
+      TOTAL_ELAPSED_TIME,EXECUTION_TIME,ROWS_PRODUCED,INSERTED_DATE, RECORD_CONTENT, ERROR_MESSAGE) select QUERY_ID, 
+      'INITIAL_LOAD_CHARGE_CHARGEMETROAPP12_DEC' as Procedure_source,QUERY_TEXT,
+      START_TIME,END_TIME,TOTAL_ELAPSED_TIME,EXECUTION_TIME,ROWS_PRODUCED,CURRENT_TIMESTAMP() 
+      as inserted_date,NULL, ERROR_MESSAGE from table(information_schema.QUERY_HISTORY_BY_SESSION()) as T1 
+      where EXECUTION_STATUS LIKE 'FAILED%' order by START_TIME;`});
+    snowflake.execute ({sqlText: "commit"});
+}
+$$;
+

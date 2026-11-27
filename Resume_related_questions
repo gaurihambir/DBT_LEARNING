@@ -1,0 +1,54 @@
+1. Questions on "Boosting Report Performance by 50%"
+Interviewer may ask:
+How did you calculate 50% improvement?
+What was the report runtime before and after optimization?
+What changes did you implement?
+How did Snowflake help achieve this?
+Which query tuning techniques did you use?
+Did you use clustering keys, materialized views, caching, or warehouse scaling?
+
+==>
+We had Power BI reports querying Snowflake tables containing approximately  million OF records. The average report refresh time was around 10 minutes.
+
+After analysis, I identified:
+
+Unoptimized joins
+Repeated aggregations
+Missing clustering on frequently filtered columns
+Large scans across micro-partitions
+
+I implemented:
+
+Query optimization
+Intermediate aggregate tables
+Clustering keys on date and business dimensions
+Proper warehouse sizing
+
+As a result, report refresh time reduced from 10 minutes to around 5 minutes, which translates to roughly a 50% performance improvement.
+
+2.How did you identify the bottleneck?
+
+Answer:
+
+Using Snowflake Query Profile, I analyzed execution time, partition scans, joins, and warehouse resource consumption. Query Profile helped identify expensive operations and optimize them.
+
+
+2. Questions on "100% Data Consistency"
+Possible Questions
+What do you mean by 100% data consistency?
+How was consistency measured?
+How did you validate the data?
+What reconciliation framework did you use?
+How did you handle duplicates and missing records?
+
+By 100% data consistency, I mean that all records loaded into Snowflake were successfully reconciled against source systems using validation rules.
+
+We implemented:
+
+Source-to-target count validation
+Checksum/hash validation
+Duplicate detection
+Null checks
+Business rule validations
+
+Before publishing data to consumers, reconciliation checks had to pass. This ensured no data loss between source and target.

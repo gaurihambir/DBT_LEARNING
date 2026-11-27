@@ -1,0 +1,147 @@
+What Is a View?
+A view is a named SQL query stored in the database. It doesn't store data — it runs the underlying query every time you SELECT from it.
+
+CREATE VIEW active_customers AS
+SELECT id, name, email FROM customers WHERE is_active = TRUE;
+
+SELECT * FROM active_customers; -- runs the query each time
+
+1. Standard View (Default):-
+
+CREATE OR REPLACE VIEW v_orders AS
+SELECT order_id, customer_name, amount, order_date
+FROM raw_orders
+WHERE amount > 0;
+
+Feature	Detail
+Stores data?	No — query runs every time
+Definition visible?	Yes — anyone with access can see the SQL via SHOW VIEWS or GET_DDL
+Performance	Same as running the underlying query
+Use case	Simplify complex queries, provide clean interface
+
+
+2. Secure View
+Hides the view definition (SQL) and prevents query optimizer from exposing data through optimizations.
+
+CREATE OR REPLACE SECURE VIEW sv_salary AS
+SELECT employee_id, name, salary
+FROM employees
+WHERE department = CURRENT_ROLE();
+
+Feature	Detail
+Definition visible?	No — hidden from non-owners
+Optimizer bypass?	Yes — prevents data leakage through query plan
+Performance	Slightly slower (optimizer can't fully optimize)
+Use case	Data sharing, row-level security, sensitive data
+
+When to use Secure View:
+
+Sharing data with other accounts (Data Sharing requires secure views)
+Hiding business logic
+Row-level security where WHERE clause must not be exposed
+
+-- Standard view: anyone can see this
+SELECT GET_DDL('VIEW', 'v_orders');  -- returns full SQL
+
+-- Secure view: only owner can see this
+SELECT GET_DDL('VIEW', 'sv_salary'); -- returns error for non-owners
+
+
+3. Materialized View
+Stores the precomputed results physically. Snowflake automatically refreshes it when base table changes.
+
+CREATE OR REPLACE MATERIALIZED VIEW mv_daily_sales AS
+SELECT DATE(order_date) AS sale_date,
+       COUNT(*) AS total_orders,
+       SUM(amount) AS total_revenue
+FROM raw_orders
+GROUP BY DATE(order_date);
+
+Feature	Detail
+Stores data?	Yes — results are physically stored
+Auto-refresh?	Yes — Snowflake maintains it automatically
+Performance	Fastest for reads (precomputed)
+Extra cost	Storage + serverless compute for maintenance
+Clustering	Supports automatic clustering
+Use case	Heavy aggregations queried frequently on large tables.
+
+Limitations:
+
+Cannot JOIN multiple tables
+Cannot use window functions, UDFs, HAVING, ORDER BY, LIMIT
+Cannot reference other views or materialized views
+Base table must have change tracking enabled (auto-enabled on MV creation)
+Enterprise Edition+ required
+
+4. Secure Materialized View
+Combination of secure + materialized.
+
+CREATE OR REPLACE SECURE MATERIALIZED VIEW smv_revenue AS
+SELECT region, SUM(amount) AS total
+FROM sales
+GROUP BY region;
+
+Feature	Detail
+Stores data?	Yes
+Definition hidden?	Yes
+Use case	Shared precomputed data without exposing logic
+
+Comparison Table
+                    v           Standard View	  Secure View	   Materialized View	Secure Materialized View
+Stores data?	                No	              No	           Yes	                Yes
+Definition visible?	            Yes	              No (owner only)  Yes	                No (owner only)
+Auto-refresh?	                N/A	              N/A	           Yes (auto)	        Yes (auto)
+Performance	                    Same as query	Slightly slower	   Fastest reads	    Fastest reads
+Extra cost?	                    None	        None	           Storage + compute	Storage + compute
+Data Sharing?	                Not allowed	    Required	       Not alone	        Yes
+JOINs allowed?	                Yes	            Yes	               No	                No
+Edition	Standard	            Standard	    Enterprise+	       Enterprise+
+
+
+Standard/Secure View:
+    SELECT * FROM my_view
+         │
+         ▼
+    Snowflake replaces with stored SQL
+         │
+         ▼
+    SELECT col1, col2 FROM base_table WHERE ...
+         │
+         ▼
+    Scans micro-partitions of BASE TABLE
+         │
+         ▼
+    Returns results (no storage used by view)
+
+Materialized View:
+    SELECT * FROM my_mv
+         │
+         ▼
+    Reads from PRECOMPUTED stored results
+         │
+         ▼
+    Returns results instantly (no base table scan!)
+
+    Background: Snowflake auto-refreshes when base table changes
+
+
+    Interview Q&A
+Q: Does a view store data? A: Standard & Secure views do NOT store data. Materialized views DO.
+
+Q: What's the difference between a view and a table? A: A table stores data physically. A view stores only a SQL definition and runs it on query.
+
+Q: Can you create an index on a view? A: No. Snowflake doesn't have traditional indexes. But materialized views have automatic micro-partition metadata for pruning.
+
+Q: What happens if the base table is dropped? A: The view still exists but queries on it will fail with an error.
+
+Q: Can you INSERT into a view? A: No. Views in Snowflake are read-only. You cannot INSERT/UPDATE/DELETE through a view.
+
+Q: Why is a secure view slower? A: The optimizer is restricted from pushing filters or rewriting the query to prevent exposing the view's WHERE clause logic to non-owners.
+
+Q: When is a materialized view refreshed? A: Automatically by Snowflake when the base table data changes. You do not manually refresh it.
+
+Q: Can you build a materialized view on a JOIN? A: No. Materialized views only support single-table queries.
+
+Q: Can you create a stream on a view? A: Yes, but you must enable CHANGE_TRACKING = TRUE on the view first.
+
+Q: Is a view counted toward storage cost? A: Standard/Secure views — No. Materialized views — Yes (they store data physically).

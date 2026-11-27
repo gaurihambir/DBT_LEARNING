@@ -1,0 +1,166 @@
+Q1. What Are Micro‑Partitions in Snowflake?
+
+-Micro‑partitions are Snowflake’s automatic, internal data storage units.
+-Each micro‑partition stores ~50 MB to 500 MB of compressed data
+-Data is stored in columnar format
+-Created automatically when data is loaded
+-Users do not manage them
+
+🔹 What’s Inside a Micro‑Partition?
+Each micro‑partition contains metadata such as:
+-Min / Max values for each column
+-Number of distinct values
+-NULL count
+-Data size
+
+This metadata is the key to Snowflake’s performance.
+
+WHEN WE RUN QUERY LIKE :- 
+SELECT *FROM sales WHERE order_date = '2024-01-01';
+
+Snowflake:
+
+Looks at micro‑partition metadata
+Skips partitions where order_date is outside the min/max range
+Scans only relevant micro‑partitions
+
+✅ This is called micro‑partition pruning
+✅ No index required
+
+ What Happens When Data Is Out of Order?
+🔹 The Problem
+If data is inserted randomly (e.g., different dates mixed together):
+
+Micro‑partitions contain wide min/max ranges
+Snowflake cannot prune effectively
+More partitions are scanned → slower queries
+
+When data arrives randomly, values get scattered across many micro-partitions, causing wide overlapping ranges
+BEFORE (random insert order):
+  MP1: C1 = [1,3,5,6]  → range [1:6]
+  MP2: C1 = [4,1,3,6]  → range [1:6]
+  MP3: C1 = [2,5,2,4]  → range [2:5]
+
+  WHERE C1 = 2 → Must scan MP1, MP2, MP3 (all overlap!)
+AFTER reclustering on C1:
+  MP1: C1 = [1,1,2,2]  → range [1:2]
+  MP2: C1 = [3,3,4,4]  → range [3:4]
+  MP3: C1 = [5,5,6,6]  → range [5:6]
+
+  WHERE C1 = 2 → Only scan MP1! (no overlap)
+
+Key insight: Overlapping ranges = bad pruning. Non-overlapping = great pruning.
+
+“Snowflake uses automatic micro‑partition pruning based on metadata. Clustering is optional and improves pruning when data is large or out of order, unlike traditional partitioning which is manual and rigid.”
+
+
+Q2.When would you define a clustering key? What are best practices?
+
+You define a clustering key only when automatic micro‑partitioning is not good enough.
+
+USE WHEN:
+- Table is multi-TB with millions of micro-partitions
+- Queries are running slower over time due to DML
+- High clustering depth (check with SYSTEM$CLUSTERING_INFORMATION)
+EXAMPLE:- SELECT SYSTEM$CLUSTERING_INFORMATION('SALES', '(order_date)');
+
+100 recored: total partition
+scanned partition ==100
+
+100*5/100=
+
+OUTPUT:-
+{
+  "cluster_by_keys" : "LINEAR(order_date)",
+  "total_partition_count" : 1,
+  "total_constant_partition_count" : 0,
+  "average_overlaps" : 0.0,
+  "average_depth" : 1.0,
+  "partition_depth_histogram" : {
+    "00000" : 0,
+    "00001" : 1,
+    "00002" : 0,
+    "00003" : 0,
+    "00004" : 0,
+    "00005" : 0,
+    "00006" : 0,
+    "00007" : 0,
+    "00008" : 0,
+    "00009" : 0,
+    "00010" : 0,
+    "00011" : 0,
+    "00012" : 0,
+    "00013" : 0,
+    "00014" : 0,
+    "00015" : 0,
+    "00016" : 0
+  },
+  "clustering_errors" : [ ]
+}
+
+-BEST PRACTICES:
+- Order from LOW to HIGH cardinality
+- Use expressions to reduce cardinality (e.g. TO_DATE(timestamp_col))
+- Max 3-4 columns per key
+- Best for tables queried frequently but updated infrequently
+
+COST: Reclustering consumes credits + extra storage (old micro-partitions
+-retained for Time Travel + Fail-safe)
+
+ALTER TABLE my_table CLUSTER BY (region, TO_DATE(event_ts));
+
+
+What Is Clustering?
+Clustering is how data is physically organized inside micro-partitions. When data is well-clustered on a column, rows with similar values are stored together in the same micro-partitions — enabling better pruning and faster queries.
+
+How Data Gets Stored (Without Clustering)
+Data is stored in micro-partitions (50-500 MB each, immutable, columnar). By default, Snowflake orders data by insertion order.
+
+INSERT order: random customer_ids arrive over time
+
+MP1: [101, 55, 203, 88, 12]    → range [12 : 203]
+MP2: [44, 199, 101, 77, 150]   → range [44 : 199]
+MP3: [12, 88, 55, 203, 44]     → range [12 : 203]
+
+WHERE customer_id = 55 → ALL 3 MPs overlap → scan ALL 3 (bad!)
+
+After Clustering on customer_id
+
+MP1: [12, 12, 44, 44, 55]      → range [12 : 55]
+MP2: [55, 77, 88, 88, 101]     → range [55 : 101]
+MP3: [150, 199, 203, 203]      → range [150 : 203]
+
+WHERE customer_id = 55 → Only MP1 & MP2 overlap → scan 2 (good!)
+WHERE customer_id = 203 → Only MP3 → scan 1 (great!)
+
+Interview Q&A
+Q: What is clustering in Snowflake? A: Clustering is how data is physically organized within micro-partitions. Well-clustered data has non-overlapping value ranges, enabling efficient pruning.
+
+Q: Does Snowflake have indexes? A: No traditional indexes. Snowflake uses micro-partition metadata (MIN/MAX) for pruning, which is enhanced by clustering.
+
+Q: What is clustering depth? A: The average number of overlapping micro-partitions for a given column value. Depth 1 = perfect, higher = worse.
+
+Q: Is reclustering automatic? A: Yes. Once you set CLUSTER BY, Snowflake's Automatic Clustering service handles it in the background using serverless compute.
+
+Q: Does clustering lock the table? A: No. Automatic clustering is non-blocking. Queries and DML continue normally.
+
+Q: Can I have multiple cluster keys? A: One CLUSTER BY per table, but it can include up to 3-4 columns.
+
+Q: What's the cost of clustering? A: Serverless compute credits for reclustering + extra storage for old micro-partitions during Time Travel.
+
+Q: Should I cluster every table? A: No. Only large tables (TB+) with repeated filter patterns and high clustering depth.
+
+Q: What happens if I drop the clustering key? A: Automatic clustering stops. Data stays as-is but won't be maintained. Future inserts follow natural order.
+
+Q: CLUSTER BY (A, B) vs CLUSTER BY (B, A) — does order matter? A: Yes. First column has the most impact. Put low-cardinality columns first.
+
+Interview One-Liner
+Clustering in Snowflake controls how data is physically organized within micro-partitions. Setting CLUSTER BY on frequently filtered columns reduces overlapping ranges, improving pruning from scanning 80% of data to as low as 0.05%. Automatic Clustering maintains this in the background using serverless credits. Only use it on large tables (TB+) with repeated query patterns and high clustering depth.
+
+
+how to drop cluster key?
+ALTER TABLE orders DROP CLUSTERING KEY;
+
+
+How to ad cluster key?
+ALTER TABLE orders CLUSTER BY (region, order_date);

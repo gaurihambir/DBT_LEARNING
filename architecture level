@@ -1,0 +1,49 @@
+i have a query  select count(*) from employee which snowflake layers will involve to produce resul and why?
+Case 1: Result Cache Hit (Fastest)
+If the exact query was executed before and data hasn't changed:
+
+Layers involved:
+
+Cloud Services Layer
+Query parsing
+Authentication
+Result cache lookup
+
+Warehouse: ❌ Not used
+Storage Layer: ❌ Not used
+
+Snowflake simply returns the previously computed result from the Result Cache.
+
+Case 2: Metadata Can Answer the Query
+
+Snowflake stores micro-partition metadata such as:
+
+row count
+min/max values
+number of distinct values
+null counts
+if Snowflake can derive the answer from metadata only:
+
+Layers involved:
+1.Cloud Services Layer:- Query parsing and optimization
+
+2.Storage Layer:-
+Read micro-partition metadata
+Sum row counts across partitions
+
+3.Warehouse: Usually not required or minimal involvement.
+
+Why?
+Because actual table data does not need to be scanned. Snowflake already knows:
+
+Case 3: Warehouse Required
+
+if sql is 
+SELECT COUNT(column_name) FROM EMPLOYEE; or SELECT distinct(count) FROM EMPLOYEE;
+then Snowflake usually cannot answer completely from metadata.
+
+Layers involved:
+
+Cloud Services Layer
+Virtual Warehouse (Compute Layer)
+Storage Layer

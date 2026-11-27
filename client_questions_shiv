@@ -1,0 +1,663 @@
+1.What is data injection ?
+Ingestion in Snowflake refers to the process of loading data into Snowflake tables from external or internal sources. Key methods include:
+
+Bulk Loading (COPY INTO) – Loads batched data from files in stages (S3, GCS, Azure, or internal stages)
+Snowpipe – Continuously auto-ingests new files as they arrive in a stage (event-driven or REST API)
+Snowpipe Streaming – Low-latency row-level ingestion via the Snowflake Ingest SDK, without requiring staged files
+
+Connectors/Drivers – Kafka connector, Spark connector, or client drivers (Python, JDBC, etc.) for programmatic ingestion
+
+The choice depends on latency needs (batch vs. real-time), data volume, and source system.
+****************************************************************************
+2.what is Data transformation? 
+
+Data transformation in Snowflake is the process of converting, restructuring, or enriching raw data into a more usable format. Common approaches include:
+
+SQL-based transforms – Using CREATE TABLE AS SELECT, INSERT INTO ... SELECT, views, or MERGE to reshape, filter, aggregate, or join data
+Dynamic Tables – Declaratively define transformations as SQL queries; Snowflake automatically keeps results up to date as source data changes
+Streams & Tasks – Capture change data (streams) and schedule SQL/stored procedure execution (tasks) for incremental pipelines
+dbt – SQL-based transformation framework with Snowflake-native integration for modular, version-controlled, testable data models
+Snowpark – Write transformations in Python, Java, or Scala using DataFrame APIs that execute inside Snowflake
+Stored Procedures – Encapsulate complex multi-step transformation logic
+Transformation typically sits between ingestion (raw data landing) and consumption (analytics/reporting) in a data pipeline.
+
+******************************************************************************
+3.How to transfer data from oracle to snowflake?
+1. Export & Bulk Load (DIY)
+Export Oracle data to flat files (CSV, Parquet) using Oracle tools (sqlplus, expdp, or SQL Developer)
+
+Stage files in cloud storage (S3, GCS, Azure Blob) or a Snowflake internal stage
+
+Load into Snowflake with COPY INTO:
+sql
+COPY INTO my_table
+FROM @my_stage/oracle_export.csv
+FILE_FORMAT = (TYPE = 'CSV' SKIP_HEADER = 1);
+
+2. Snowflake Connector for Oracle (Preview)
+Native Snowflake connector that replicates Oracle tables directly into Snowflake
+Supports initial load + ongoing CDC (change data capture)
+
+3. Third-Party ETL/ELT Tools
+Fivetran, Airbyte, Matillion, Informatica, Talend, or Stitch — all offer Oracle-to-Snowflake connectors with automated scheduling and CDC support
+
+4. Snowpipe + Streaming
+Use Oracle GoldenGate or Debezium to capture changes → push to Kafka → use the Snowflake Kafka Connector or Snowpipe Streaming to ingest in near real-time
+
+5. Snowpark / Python Scripts
+Use Python with cx_Oracle (or oracledb) to read from Oracle and the Snowflake Python connector to 
+
+Recommended                        Approach
+Scenario	                       Best Option
+One-time migration	               Export files + COPY INTO
+Ongoing replication with CDC	   Snowflake Connector for Oracle or Fivetran/Airbyte
+Real-time streaming	               GoldenGate/Debezium → Kafk
+
+***********************************************************************************
+4.What is snowpipe?
+Snowpipe is Snowflake's continuous, serverless data ingestion service. It automatically loads new data files into tables as they arrive in a stage.
+
+How It Works
+Files land in a cloud stage (S3, GCS, Azure Blob, or internal stage)
+Snowpipe is triggered via:
+Auto-ingest – Cloud event notifications (e.g., S3 SQS events) automatically detect new files
+REST API – Call the insertFiles endpoint to notify Snowpipe of new files
+Data is loaded into the target table using a defined COPY INTO statement
+Snowflake manages the compute (serverless — no warehouse needed)
+
+-- Create a pipe with auto-ingest
+CREATE OR REPLACE PIPE my_pipe
+  AUTO_INGEST = TRUE
+AS
+  COPY INTO my_table
+  FROM @my_stage
+  FILE_FORMAT = (TYPE = 'CSV' SKIP_HEADER = 1);
+
+Key Features
+Feature	Detail
+Serverless	No warehouse required; billed per-file based on compute used
+Near real-time	Typically loads within a minute of file arrival
+Exactly-once	Tracks loaded files to prevent duplicates (within 14 days)
+Auto-ingest	Event-driven loading via cloud notifications
+
+Snowpipe vs Snowpipe Streaming
+Snowpipe – File-based; loads staged files
+Snowpipe Streaming – Row-based; inserts rows directly via the Ingest SDK with sub-second latency, no files needed
+
+
+*************************************************************
+5.What is snowpark ?
+Snowpark is Snowflake's developer framework that lets you write data pipelines, transformations, and applications in Python, Java, or Scala — with all processing executed inside Snowflake.
+
+Key Concepts
+DataFrame API – Familiar pandas-like syntax that translates to SQL and runs on Snowflake's engine:
+
+python
+from 
+snowflake.snowpark import Session
+session = Session.builder.configs(connection_params).create()
+df = session.table("my_table")
+result = df.filter(df["status"] == "active").group_by("region").count()
+result.show()
+User-Defined Functions (UDFs) – Write custom scalar or vectorized functions in Python that execute in Snowflake:
+
+python
+@udf(name="double_it", return_type=IntegerType())
+def double_it(x: int) -> int:
+    return x * 2
+Stored Procedures – Deploy Python procedures that run serverside for complex logic, ML training, etc.
+
+UDTFs – Table functions that return multiple rows per input
+
+Key Features
+Feature	Detail
+Pushdown execution	                Code runs inside Snowflake, not on the client
+No data movement	D               data stays in Snowf
+lake — no extraction needed
+ML integration	                    Train models with scikit-learn, XGBoost, etc. via Snowpark ML
+Serverless or warehouse	Run on traditional warehouses or Snowpark Container Services
+Language support	Python, Java, Scala
+Common Use Cases
+Data engineering –           Build ETL/ELT pipelines in Python instead of SQL
+Machine learning –           Feature engineering, model training, and inference
+Data apps –                  Power Streamlit apps with Snowpark as the backend
+Complex transformations –    Logic that's difficult to express in pure SQL
+***************************************************************************
+6.Diff btw temp view and materialized view?
+Feature	        Temporary View	                            Materialized View
+Storage	         No data stored — just a saved SQL query	Data is physically stored and precomputed
+Performance	     Query runs every time                      the view is accessedFaster reads — results are cached/precomputed
+Auto-refresh	 N/A — always runs live query	            Snowflake automatically refreshes when base data changes
+Scope	         Exists only for the duration of the session	Persistent — survives across sessions
+Cost	         No storage cost; compute cost on each query	Storage cost + serverless compute cost for auto-maintenance
+Syntax	         CREATE TEMPORARY VIEW ...	                    CREATE MATERIALIZED VIEW ...
+
+When to Use
+Temporary View – Short-lived, session-scoped logic; ad-hoc analysis; no need to persist
+Materialized View – Frequently queried aggregations/joins on large tables where you want faster reads and can tolerate slight maintenance cost
+Example
+sql
+-- Temporary view (session only)
+CREATE TEMPORARY VIEW my_temp_view AS
+SELECT region, SUM(amount) AS total
+FROM sales
+GROUP BY region;
+
+-- Materialized view (persistent, auto-refreshed)
+CREATE MATERIALIZED VIEW my_mat_view AS
+SELECT region, SUM(amount) AS total
+FROM sales
+GROUP BY region;
+
+Note: Materialized views in Snowflake have restrictions — they support only a single base table (no joins), and limited SQL constructs (no window functions, UDFs, etc.).
+
+************************************************************************************
+7.Structure of transactional procedure 
+
+
+
+
+*****************************************************8
+8.How do you utilise the store procedure?
+Using Stored Procedures in Snowflake
+1. Call a Procedure
+sql
+CALL my_procedure('Alice', 100);
+
+3. Schedule with Tasks
+sql
+CREATE OR REPLACE TASK daily_etl
+  WAREHOUSE = my_warehouse
+  SCHEDULE = 'USING CRON 0 6 * * * America/New_York'
+AS
+  CALL my_etl_procedure();
+
+ALTER TASK daily_etl RESUME;
+
+4. Call from Python (Snowpark)
+python
+session.call("my_procedure", "Alice", 100)
+
+5. Chain Procedures Together
+sql
+CREATE OR REPLACE PROCEDURE run_pipeline()
+  RETURNS STRING
+  LANGUAGE SQL
+AS
+$$
+BEGIN
+  CALL extract_data();
+  CALL transform_data();
+  CALL load_data();
+  RETURN 'Pipeline complete';
+END;
+$$;
+
+6. Grant Access to Others
+sql
+GRANT USAGE ON PROCEDURE my_procedure(STRING, NUMBER) TO ROLE analyst_role;
+
+Common Use Cases
+Use Case	                          Example
+ETL pipelines	                     Orchestrate multi-step data loads
+Data maintenance	                 Archiving, purging old records
+Business logic	                     Calculations, validations, approvals
+Admin tasks	                         Grant management, monitoring
+Scheduled jobs	                     Pair with Tasks for automation
+
+Useful Commands                 
+sql
+SHOW PROCEDURES;                          -- List all procedures
+DESCRIBE PROCEDURE my_proc(STRING);       -- View definition
+DROP PROCEDURE my_proc(STRING, NUMBER);   -- Delete procedure
+
+**************************************************************************
+9.What is Partition 
+10.How do you define partition  in snowflake?
+11.What is clustering ?
+
+Partition in Snowflake
+A partition is a way of dividing table data into smaller, manageable chunks to improve query performance. In Snowflake, this is done automatically via micro-partitions.
+
+You Don't Manually Define Partitions
+Unlike Oracle or SQL Server, Snowflake does not support PARTITION BY in table DDL. Partitioning is automatic.
+
+sql
+-- ❌ This does NOT work in Snowflake
+CREATE TABLE orders (
+  id INT,
+  order_date DATE
+) PARTITION BY (order_date);
+
+-- ✅ Just create the table — Snowflake auto-partitions
+CREATE TABLE orders (
+  id INT,
+  order_date DATE
+);
+What You CAN Define: Clustering Keys
+To influence how micro-partitions are organized, define a clustering key:
+
+sql
+-- Define clustering key at creation
+CREATE TABLE orders (
+  id INT,
+  order_date DATE,
+  region STRING
+) CLUSTER BY (order_date, region);
+
+-- Or add it later
+ALTER TABLE orders CLUSTER BY (order_date, region);
+
+-- Remove clustering
+ALTER TABLE orders DROP CLUSTERING KEY;
+How Micro-Partitions Work
+text
+Table: orders (1 billion rows)
+    ┌─────────────────┐
+    │ Micro-Partition 1│  → Jan 1-3 data, Region A
+    │ Micro-Partition 2│  → Jan 1-3 data, Region B
+    │ Micro-Partition 3│  → Jan 4-6 data, Region A
+    │ ...               │
+    │ Micro-Partition N│  → Dec 29-31 data, Region C
+    └─────────────────┘
+    
+Query: WHERE order_date = '2025-06-15' AND region = 'A'
+→ Snowflake prunes to only the relevant micro-partitions
+→ Scans a tiny fraction of the table
+Monitor Clustering Quality
+sql
+
+-- Check how well data is clustered
+SELECT SYSTEM$CLUSTERING_INFORMATION('orders', '(order_date, region)');
+
+-- Check clustering depth
+SELECT SYSTEM$CLUSTERING_DEPTH('orders', '(order_date)');
+Summary
+Concept	How It Works
+Micro-partitions	                Automatic, 50–500 MB each, immutable
+Clustering key	                    Optional — tells Snowflake how to organize data
+Reclustering	                    Automatic (serverless) when clustering key is defined
+Pruning	Snowflake                   skips irrelevant partitions using metadata
+Manual partitions	                Not supported — Snowflake manages it for you.
+
+***************************************************************************************
+12.How do you define transaction in snowflake ?
+A transaction in Snowflake is a sequence of SQL statements that execute as a single atomic unit — either all succeed (COMMIT) or all fail (ROLLBACK).
+
+Defining Transactions
+Explicit Transaction
+sql
+BEGIN TRANSACTION;
+
+  INSERT INTO accounts (id, balance) VALUES (1, 1000);
+  UPDATE accounts SET balance = balance - 200 WHERE id = 2;
+  UPDATE accounts SET balance = balance + 200 WHERE id = 1;
+
+COMMIT;
+
+With Rollback on Error
+sql
+BEGIN TRANSACTION;
+
+  DELETE FROM staging_table;
+  INSERT INTO staging_table SELECT * FROM raw_data;
+
+  -- If something goes wrong
+  -- ROLLBACK;
+
+COMMIT;
+
+Inside a Stored Procedure
+sql
+CREATE OR REPLACE PROCEDURE safe_transfer(from_id INT, to_id INT, amount NUMBER)
+  RETURNS STRING
+  LANGUAGE SQL
+AS
+$$
+BEGIN
+  BEGIN TRANSACTION;
+    UPDATE accounts SET balance = balance - :amount WHERE id = :from_id;
+    UPDATE accounts SET balance = balance + :amount WHERE id = :to_id;
+  COMMIT;
+  RETURN 'Success';
+EXCEPTION
+  WHEN OTHER THEN
+    ROLLBACK;
+    RETURN 'Failed: ' || SQLERRM;
+END;
+$$;
+
+
+Transaction Properties (ACID)
+Property	Description
+Atomicity	All statements succeed or none do
+Consistency	Data remains valid after the transaction
+Isolation	Concurrent transactions don't interfere
+Durability	Committed data is permanently saved
+
+
+Key Commands
+Command	Purpose
+BEGIN or BEGIN TRANSACTION	Start a transaction
+COMMIT	Save all changes
+ROLLBACK	Undo all changes
+SHOW TRANSACTIONS	View active transactions
+
+Transaction Behavior Settings
+sql
+-- Auto-commit (default: ON — each statement is its own transaction)
+ALTER SESSION SET AUTOCOMMIT = FALSE;
+
+-- Set transaction timeout (seconds)
+ALTER SESSION SET TRANSACTION_ABORT_ON_ERROR = TRUE;
+Key Points
+Default behavior: AUTOCOMMIT = TRUE — every statement is an implicit transaction
+Explicit transactions require BEGIN and end with COMMIT or ROLLBACK
+Scoped transactions in stored procedures auto-rollback if an unhandled error occurs
+DDL statements (CREATE, DROP, ALTER) auto-commit and cannot be rolled back
+
+
+********************************************************************
+13.What is data warehouse?
+
+A data warehouse is a centralized repository that stores large volumes of structured and semi-structured data from multiple sources, optimized for analytical queries and reporting.
+
+Key Characteristics
+Characteristic	                            Description
+Subject-oriented	                        Organized around business subjects (sales, customers, products)
+Integrated	                                Combines data from multiple sources into a unified format
+Non-volatile	                            Data is stable once loaded — not frequently updated/deleted
+Time-variant	                            Stores historical data for trend analysis over time
+
+
+Snowflake as a Data Warehouse
+Snowflake is a cloud-native data warehouse with unique advantages:
+
+Separation of storage & compute — Scale independently
+Virtual warehouses —      Dedicated compute clusters for different workloads
+Near-zero maintenance — No indexing, tuning, or vacuuming
+Semi-structured support — Native VARIANT type for JSON, Avro, Parquet
+Concurrency — Multiple warehouses query the same data without contention
+sql
+-- Create a virtual warehouse (compute)
+CREATE WAREHOUSE analytics_wh
+  WAREHOUSE_SIZE = 'MEDIUM'
+  AUTO_SUSPEND = 300
+  AUTO_RESUME = TRUE;
+******************************************************************
+What is aggregation how  many types ?
+Aggregation is the process of computing a summary value from a set of rows — such as totals, averages, counts, etc.
+
+Type	                  Functions
+Basic	                  COUNT, SUM, AVG, MIN, MAX
+Statistical	              MEDIAN, MODE, STDDEV, VARIANCE, PERCENTILE, CORR
+Conditional	              COUN/IF, SUM(IFF(...)), CASE inside aggregates
+Window	                  Any aggregate with OVER (PARTITION BY ... ORDER BY ...)
+Array/Object	          ARRAY_AGG, OBJECT_AGG
+Grouping	              GROUP BY, ROLLUP, CUBE, GROUPING SETS
+Approximate            	  APPROX_COUNT_DISTINCT, APPROX_PERCENTILE, APPROX_TOP_K
+
+
+What is cube function :
+CUBE Function
+CUBE generates aggregations for ALL possible combinations of the specified columns.
+
+What is grouping set 
+GROUPING SETS lets you manually pick exactly which groupings you want.
+
+
+eature	Groupings Produced	Use Case
+ROLLUP  (A,B)	(A,B), (A), ()	Hierarchical subtotals
+CUBE    (A,B)	(A,B), (A), (B), ()	Cross-tabulation / all combos
+GROUPING SETS(...)	Exactly what you specify	Custom subtotal combinations
+
+
+*********************************************************************************************
+What kind of error will get while running store procedure in snowflake :
+
+1.SQL Compilation Errors (At Runtime Inside the Procedure)
+Although the procedure compiles successfully, dynamic SQL inside it may fail.
+✅ Examples
+
+SQL compilation error: Object does not exist
+SQL compilation error: Invalid identifier
+SQL compilation error: Syntax error line X
+
+2.Runtime Logic Errors (Data or Code Related)
+These happen due to bad data or logic, not Snowflake infrastructure.
+✅ Examples
+
+Numeric value 'ABC' is not recognized
+Division by zero
+NULL result in non‑nullable column
+
+3. Permission / Security Errors
+Very common when procedures run under caller’s role.
+✅ Examples
+
+4.Timeout & Resource Monitor Errors
+✅ Examples
+
+Statement exceeded maximum execution time
+Query canceled due to resource monitor limit
+
+SQL access control error: Insufficient privileges
+Not authorized to operate on table
+
+5.Internal / Optimizer Errors (Rare, but Possible)
+✅ Examples
+
+
+SQL execution internal error
+Unable to optimize query plan
+******************************************************************************
+If the volume is very high, extremely high, and you are running a procedure making a big joint, it may fail. What kind of error it may give?
+
+When running a stored procedure with a large join on extremely high volume data, these are the likely errors:
+
+1. Out of Memory / Spilling Errors
+text
+Insufficient memory or threads to execute the current query
+Query produced more output than expected — consider adding more specific filters
+Join result exceeds warehouse memory, causes disk spilling, and eventually fails
+
+2. Warehouse Timeout
+text
+Statement reached its statement or warehouse timeout of <N> second(s)
+The join takes too long and hits the STATEMENT_TIMEOUT_IN_SECONDS limit
+
+3. Cartesian Product / Exploding Joins
+text
+SQL compilation error: Unsupported subquery type cannot be evaluated
+Result of a query is too large (exceeded <N> rows)
+Missing or incorrect join condition creates a cross join, multiplying rows exponentially
+
+4. Remote Disk Spilling Failure
+text
+Query exceeded the maximum allowed fixed memory limit
+Query ran out of local and remote disk space during execution
+Data spills from memory → local disk → remote disk, and all are exhausted
+
+5. Transaction Lock Timeout
+text
+Statement <id> is blocked on a lock held by statement <id>
+Lock wait timeout exceeded
+Long-running procedure holds locks, blocking or getting blocked
+
+6. Warehouse Suspension During Execution
+text
+Warehouse 'WH_NAME' was suspended while query was running
+
+How to Fix
+Solution	                       Action
+Scale up warehouse	               ALTER WAREHOUSE wh SET WAREHOUSE_SIZE = '2X-LARGE'
+Increase timeout	               ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 7200
+Break into batches	               Process data in chunks (by date, region, etc.)
+Add filters early	               Filter before joining to reduce row count
+Use clustering keys	               Ensure join columns are clustered for pruning
+Optimize join order	               Put the smaller table first, use explicit join hints
+Use temporary tables	           Materialize intermediate results before the big join
+
+summary:-we get error
+1.Warehouse ran out of memory
+2.Insufficient disk space for spill.
+3.Query canceled due to excessive resource consumption
+4.SQL compilation error: Unable to optimize query plan.
+5.Query execution timed out
+
+********************************************************************************
+What is cursor ?
+A cursor is a database object that allows you to process query results row‑by‑row, instead of processing all rows at once.
+👉 Normally, SQL works on sets of rows.
+👉 A cursor is used when you need row‑by‑row logic (procedural processing).
+
+Cursor Lifecycle
+text
+DECLARE  →  OPEN  →  FETCH / FOR loop  →  CLOSE
+
+When to Use Cursors
+Use Case	                                             Example
+Row-by-row processing	                       Apply different logic per row
+Dynamic operations	                           Build and execute dynamic SQL per row
+Complex business logic	                       Multi-step updates that vary per record
+Data migration	                               Transform and load row by row
+
+When NOT to Use Cursors
+Simple aggregations – Use SQL aggregates instead
+Bulk updates – Use UPDATE ... SET ... WHERE or MERGE
+High volume – Cursors are slow; prefer set-based SQL operations
+Key point: Cursors are significantly slower than set-based SQL. Use them only when row-by-row logic is truly necessary.
+
+*****************************************************************************
+What is external table and how it reads ?
+External Table in Snowflake
+An external table is a read-only table that references data stored outside Snowflake — in cloud storage (S3, GCS, Azure Blob) — without loading it into Snowflake.
+
+How It Works
+text
+Cloud Storage (S3/GCS/Azure)          Snowflake
+┌──────────────────────┐         ┌──────────────────┐
+│  data/                │         │  External Table   │
+│  ├── file1.parquet   │ ◄────── │  (metadata only)  │
+│  ├── file2.parquet   │  reads  │  No data stored   │
+│  └── file3.csv       │  at     │  in Snowflake     │
+└──────────────────────┘  query  └──────────────────┘
+                          time
+Setup Steps
+1. Create External Stage
+sql
+CREATE OR REPLACE STAGE my_ext_stage
+  URL = 's3://my-bucket/data/'
+  STORAGE_INTEGRATION = my_s3_integration
+  FILE_FORMAT = (TYPE = 'PARQUET');
+
+2. Create External Table
+sql
+CREATE OR REPLACE EXTERNAL TABLE my_ext_table (
+    id          INT     AS (VALUE:id::INT),
+    name        STRING  AS (VALUE:name::STRING),
+    amount      DECIMAL AS (VALUE:amount::DECIMAL(10,2)),
+    event_date  DATE    AS (VALUE:event_date::DATE)
+)
+WITH LOCATION = @my_ext_stage
+FILE_FORMAT = (TYPE = 'PARQUET')
+AUTO_REFRESH = TRUE;
+
+3. Query It Like a Normal Table
+sql
+SELECT id, name, amount
+FROM my_ext_table
+WHERE event_date >= '2025-01-01';
+
+How It Reads Data
+Step	What Happens
+1. Metadata	Snowflake stores partition-level metadata (file paths, column min/max)
+2. Query	When queried, Snowflake uses metadata to prune irrelevant files
+3. Fetch	Only relevant files are read from cloud storage at query time
+4. Return	Data is processed and returned — never stored in Snowflake
+Auto-Refresh (Event-Driven)
+sql
+-- Automatically detects new files via cloud event notifications
+ALTER EXTERNAL TABLE my_ext_table REFRESH;
+*************************************************************************************
+Diff btw external stage and external table 
+"An external stage is a file path pointer to cloud storage. An external table is a queryable SQL table built on top of that stage."
+
+**********************************************************************
+What is iceberg 
+Advantage of parquet and iceberg in external table 
+How do clone external parquet table
+
+An Iceberg Table is a Snowflake table that stores data in open Apache Iceberg format (Parquet files + Iceberg metadata) in your own cloud storage, instead of Snowflake's proprietary internal format
+
+Why Was It Introduced?
+Problem: Organizations faced these challenges:
+
+Challenge	                         Description
+Vendor lock-in	                   data in Snowflake's proprietary format couldn't be read by other engines
+Data duplication	                 Had to copy data between Snowflake, Spark, Trino, etc.
+Cost	                             Storing same data in multiple systems = double/triple storage costs
+Data lake limitations	             External tables were read-only — couldn't UPDATE or DELETE
+Interoperability	                 Different teams using different engines couldn't share data easily
+
+Solution: Iceberg tables give you full Snowflake power (DML, ACID, performance) while keeping data in an open, portable format that any engine can read.
+
+Advantages
+1. No Vendor Lock-In
+Your data in open Parquet format → readable by ANY engine
+  - Snowflake ✅
+  - Apache Spark ✅
+  - Trino / Presto ✅
+  - Apache Flink ✅
+  - Dremio ✅
+  - AWS Athena ✅
+
+  2. Full DML (Unlike External Tables)
+sql
+-- External table: ❌ Read-only
+-- Iceberg table:  ✅ Full read/write
+INSERT INTO iceberg_table VALUES (...);
+UPDATE iceberg_table SET col = 'new' WHERE id = 1;
+DELETE FROM iceberg_table WHERE status = 'old';
+MERGE INTO iceberg_table USING source ON ...;
+
+3. Cost Savings
+Data lives in your cloud storage (S3/GCS/Azure) — you control storage costs
+No duplication — one copy of data shared across all engines
+Snowflake charges only for compute, not storage.
+
+4. ACID Transactions
+Full transactional guarantees even though data is in cloud storage.
+Concurrent reads and writes are safe
+5. Time Travel
+Snapshot-based history — query data as it was at a previous point in time
+Rollback to earlier versions
+6. Schema Evolution
+Add, rename, or drop columns without rewriting all data files
+Backward-compatible changes
+7. Partition Evolution
+Change how data is partitioned without rewriting existing data
+No costly re-partitioning jobs
+8. Near-Native Performance
+Snowflake optimizes queries on Iceberg tables with metadata pruning
+Much faster than external tables
+
+When to Use Iceberg Tables
+Use Case	                 Why Iceberg
+Multi-engine analytics	     Snowflake + Spark + Trino on same data
+Data lakehouse	             Combine data lake flexibility with warehouse features
+Cost optimization	         Store data in cheaper cloud storage
+Avoid lock-in	             Keep option to switch/add engines
+ML pipelines	             Spark for training, Snowflake for serving
+Data sharing	             Share data across teams using different tools
+
+Implortant:-
+You cannot directly clone an external table in Snowflake.
+
+Why?
+External tables only store metadata (file locations, schema, partitions), while the actual data lives outside Snowflake (e.g., in S3, Azure Blob, GCS). Since there’s no internal storage, Snowflake’s zero-copy cloning doesn’t apply.
+
+Important: Snowflake CLONE does NOT support external tables. You need alternative approaches:
+Option 1: Create Another External Table (Same Data)
+Option 2: Load into a Regular Table (Copy Data)
+Option 3: Load into an Iceberg Table (Copy + Keep Open Format)
